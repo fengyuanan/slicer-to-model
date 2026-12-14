@@ -73,7 +73,8 @@ def _reduce_mesh(raw, reduction, report):
 
 
 def export_masks(run, masks, source, output, branch='A', smooth_iterations=0, reduction=0., *,
-                 coverage_path=None, validation_status=None, coordinate_frame='W'):
+                 coverage_path=None, validation_status=None, coordinate_frame='W',
+                 coverage_paths=None, probability_paths=None):
     # 旧调用方仍按位置传 0，待 CLI 与重建入口一并迁移后移除参数。
     if smooth_iterations != 0:
         raise ValueError('超声网格已移除 Taubin 平滑，请省略平滑设置或传 0')
@@ -81,7 +82,12 @@ def export_masks(run, masks, source, output, branch='A', smooth_iterations=0, re
         raise ValueError('删面比例须在 [0,1)')
     coverage_path = coverage_path or run/f'coverage_{branch}.mha'
     coverage_image = sitk.ReadImage(str(coverage_path))
-    coverage = sitk.GetArrayFromImage(coverage_image).astype(bool)
+    volume_path = run/f'volume_{branch}.mha'
+    if volume_path.exists() and not coverage_image.IsSameImageGeometryAs(sitk.ReadImage(str(volume_path))):
+        raise ValueError('覆盖图和灰度体须使用同一物理网格')
+    coverage_paths = coverage_paths or {}
+    probability_paths = probability_paths or {}
+    shared_coverage = sitk.GetArrayFromImage(coverage_image).astype(bool)
     output.mkdir(parents=True, exist_ok=False)
     affine = image_affine(coverage_image)
     voxel_volume = np.prod(coverage_image.GetSpacing())
@@ -89,6 +95,11 @@ def export_masks(run, masks, source, output, branch='A', smooth_iterations=0, re
     for name, value in masks.items():
         if name not in records:
             raise ValueError(f'未知组织名 {name}，可用 {list(LABELS)}')
+        label_coverage_path = coverage_paths.get(name, coverage_path)
+        label_coverage_image = sitk.ReadImage(str(label_coverage_path))
+        if not label_coverage_image.IsSameImageGeometryAs(coverage_image):
+            raise ValueError(f'{name} 标签覆盖和灰度体须使用同一物理网格')
+        coverage = shared_coverage & (sitk.GetArrayFromImage(label_coverage_image) != 0)
         if isinstance(value, np.ndarray):
             mask = value
         else:
@@ -99,13 +110,26 @@ def export_masks(run, masks, source, output, branch='A', smooth_iterations=0, re
             if not np.isin(pixels, [0, 1, 255]).all():
                 raise ValueError(f'{name} 需要独立二值 mask')
             mask = pixels != 0
+        if mask.shape != coverage.shape or not np.isin(mask, [0, 1, 255]).all():
+            raise ValueError(f'{name} 需要同一网格上的独立二值 mask')
+        mask = mask != 0
         outside = int(np.count_nonzero(mask & ~coverage))
         mask = mask & coverage
         write_image(output/f'{name}.mha', mask.astype(np.uint8), coverage_image)
+        write_image(output/f'{name}_coverage.mha', coverage.astype(np.uint8), coverage_image)
         rec = records[name]
-        if validation_status:
-            rec['validation_status'] = validation_status
-        rec.update(source=source, outside_coverage_voxels=outside, mask=f'{name}.mha', status='empty_in_coverage')
+        validation = validation_status.get(name) if isinstance(validation_status, dict) else validation_status
+        if validation:
+            rec['validation_status'] = validation
+        rec.update(source=source.get(name) if isinstance(source, dict) else source,
+                   outside_coverage_voxels=outside, mask=f'{name}.mha',
+                   status='empty_in_coverage' if coverage.any() else 'unobserved',
+                   coverage=f'{name}_coverage.mha', observed_voxels=int(coverage.sum()))
+        if name in probability_paths:
+            probability_path = probability_paths[name]
+            if not sitk.ReadImage(str(probability_path)).IsSameImageGeometryAs(coverage_image):
+                raise ValueError(f'{name} 概率和灰度体须使用同一物理网格')
+            rec['probability'] = str(probability_path.resolve())
         count, center, box = mask_geometry(mask, affine)
         if not count:
             continue
@@ -137,3 +161,4 @@ def export_masks(run, masks, source, output, branch='A', smooth_iterations=0, re
                slicer_stl_import='LPS (numerical storage convention only)', masks='independent binary, overlap allowed',
                coverage=str(coverage_path.resolve()),
                decimate_reduction=reduction, structures=records))
+    return output/'structures.json'
