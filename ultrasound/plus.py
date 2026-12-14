@@ -54,6 +54,52 @@ def direct_sampling(grid, shape, matrices):
     return direct
 
 
+def reconstruct_plus(executable, out, sweep, selected, matrices, spacing):
+    """以所选有效帧构造网格，执行 LINEAR / MEAN / 不填洞的 PLUS 重建。
+
+    matrices 为 W <- 裁剪像素，含毫米尺度。返回实际 Grid、zyx 灰度、
+    正导出权重支撑及元数据。未选帧可包含无效时间或位姿。
+    """
+    selected = np.asarray(selected)
+    matrices = np.asarray(matrices)
+    ids = np.asarray(sweep.ids)
+    if ids.ndim != 1 or not ids.size:
+        raise ValueError('PLUS 输入源帧不能为空且帧号必须为一维')
+    count = len(ids)
+    if selected.shape != (count,) or selected.dtype != bool:
+        raise ValueError('PLUS selected 必须是与源帧等长的一维布尔掩膜')
+    if not selected.any():
+        raise ValueError('PLUS 必须至少选中一帧')
+    times = np.asarray(sweep.times)
+    reasons = np.asarray(sweep.reasons)
+    poses = np.asarray(sweep.end_poses)
+    if (times.shape != (count,) or reasons.shape != (count,) or poses.shape != (count, 4, 4)
+            or matrices.shape != (count, 4, 4)):
+        raise ValueError('PLUS 时间、位姿、状态及像素变换必须与源帧逐一对应')
+    if (np.any(reasons[selected] != 'ok') or not np.isfinite(times[selected]).all()
+            or not np.isfinite(poses[selected]).all() or not np.isfinite(matrices[selected]).all()):
+        raise ValueError('PLUS 选中帧必须有有效位姿、有限时间和有限像素变换')
+    rotations = poses[selected, :3, :3]
+    if (not np.allclose(poses[selected, 3], [0, 0, 0, 1], atol=1e-10, rtol=0)
+            or not np.allclose(rotations.swapaxes(1, 2) @ rotations, np.eye(3), atol=1e-8, rtol=0)
+            or not np.allclose(np.linalg.det(rotations), 1, atol=1e-8, rtol=0)):
+        raise ValueError('PLUS 选中帧位姿必须是刚体变换')
+    if (not np.allclose(matrices[selected, 3], [0, 0, 0, 1], atol=1e-10, rtol=0)
+            or np.any(np.linalg.det(matrices[selected, :3, :3]) == 0)):
+        raise ValueError('PLUS 选中帧像素变换必须是非退化仿射变换')
+    if np.ndim(spacing) != 0:
+        raise ValueError('PLUS spacing 必须是有限正标量，单位 mm')
+    spacing = float(spacing)
+    if not np.isfinite(spacing) or spacing <= 0:
+        raise ValueError('PLUS spacing 必须是有限正标量，单位 mm')
+    if min(sweep.geometry.active_shape) < 1:
+        raise ValueError('PLUS 有效裁剪区不能为空')
+    grid = Grid.from_planes(sweep.geometry, matrices[selected], spacing)
+    out = Path(out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    return run_plus(Path(executable).resolve(), out, sweep, selected, matrices, grid, 'linear')
+
+
 def run_plus(executable, out, sweep, selected, matrices, grid, method, *, frame_index=None):
     out = out.resolve()
     sequence = out/'tracked_frames.mha'
@@ -86,8 +132,16 @@ def run_plus(executable, out, sweep, selected, matrices, grid, method, *, frame_
         raise ValueError(f'PLUS 日志未提供实际融合帧数：{log_path}')
     if (int(used[1]), int(used[2])) != (expected, expected):
         raise ValueError(f'PLUS 实际融合 {used[1]}/{used[2]} 帧，预期 {expected}/{expected}，详见 {log_path}')
+    version = re.search(r'\bPlus(?:Lib|App)?(?: version)?[-: ]+(\d+\.\d+[^\s|]*)', text, flags=re.I)
+    if version is None:
+        raise ValueError(f'PLUS 日志未提供版本：{log_path}')
+    if not volume.is_file() or not weight.is_file():
+        raise ValueError(f'PLUS 未生成灰度或累积权重文件，详见 {log_path}')
     img = sitk.ReadImage(str(volume))
     accum = sitk.ReadImage(str(weight))
+    if (img.GetDimension() != 3 or accum.GetDimension() != 3
+            or img.GetNumberOfComponentsPerPixel() != 1 or accum.GetNumberOfComponentsPerPixel() != 1):
+        raise ValueError(f'PLUS 输出必须是三维单通道灰度和权重，详见 {log_path}')
     if (not img.IsSameImageGeometryAs(accum) or img.GetSize() != grid.size
             or not np.allclose(img.GetOrigin(), grid.origin, atol=1e-3, rtol=0)
             or not np.allclose(img.GetSpacing(), grid.spacing) or not np.allclose(img.GetDirection(), np.eye(3).ravel())):
@@ -96,15 +150,18 @@ def run_plus(executable, out, sweep, selected, matrices, grid, method, *, frame_
     common = Grid(np.asarray(img.GetOrigin()), img.GetSize(), img.GetSpacing()[0])
     grayscale = sitk.GetArrayFromImage(img)
     weights = sitk.GetArrayViewFromImage(accum)
+    if not np.isfinite(grayscale).all() or not np.isfinite(weights).all() or np.any(weights < 0):
+        raise ValueError(f'PLUS 输出包含非有限灰度、非有限或负累积权重，详见 {log_path}')
     support = weights > 0
+    if not support.any():
+        raise ValueError(f'PLUS 输出没有正累积权重支撑，详见 {log_path}')
     direct = direct_sampling(common, sweep.geometry.active_shape, matrices[selected])
     coverage_path = out/'coverage_B.mha'
     direct_path = out/'direct_sampling_B.mha'
     write_image(coverage_path, support.astype(np.uint8), img)
     write_image(direct_path, direct.astype(np.uint8), img)
-    version = re.search(r'\bPlus(?:Lib|App)?(?: version)?[-: ]+(\d+\.\d+[^\s|]*)', text, flags=re.I)
     meta = dict(executable=str(executable), command=args, fused_frames=int(used[1]), sequence_frames=int(used[2]),
-                version=version[1] if version else None, settings=settings,
+                version=version[1], settings=settings,
                 grid=dict(size_xyz=img.GetSize(), origin_xyz_mm=img.GetOrigin(), spacing_xyz_mm=img.GetSpacing(),
                           direction=np.asarray(img.GetDirection()).reshape(3, 3).tolist(), array_order='zyx',
                           reference_frame='Reference (W)', units='mm'),

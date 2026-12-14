@@ -9,8 +9,8 @@ import numpy as np
 from core.io import write_json
 from .geometry import calibrated_poses
 from .phantom import synthetic_sweep
-from .plus import run_plus
-from .reconstruction import Grid, difference, frames, holdout_error
+from .plus import reconstruct_plus
+from .reconstruction import difference, frames, holdout_error
 
 
 def verify_sequence(path, sweep, selected, matrices):
@@ -65,7 +65,6 @@ def main():
     selected = valid & ~holdout
     calibration = dict(source='synthetic construction: E, P and I axes coincide', T_E_from_I=np.eye(4).tolist())
     matrices = calibrated_poses(sweep.end_poses, calibration) @ sweep.geometry.cropped_affine
-    grid = Grid.from_planes(sweep.geometry, matrices[selected], 1.)
     executable = args.plus.resolve()
     transforms = out/'frame_transforms.npz'
     np.savez(transforms, frame_id=sweep.ids, frame_time_s=sweep.times, valid_pose=valid, selected=selected,
@@ -77,12 +76,9 @@ def main():
                     frame_transforms=transforms.name,
                     requested_settings=dict(interpolation='LINEAR', compounding='MEAN', fill_holes=False))
     try:
-        grid, volume, support, manifest['plus'] = run_plus(executable, out, sweep, selected, matrices, grid, 'linear')
+        grid, volume, support, manifest['plus'] = reconstruct_plus(executable, out, sweep, selected, matrices, 1.)
         manifest['sequence_verification'] = verify_sequence(out/'tracked_frames.mha', sweep, selected, matrices)
         np.testing.assert_equal(manifest['plus']['fused_frames'], 60)
-        np.testing.assert_equal(bool(manifest['plus']['version']), True, err_msg='PLUS 版本缺失')
-        if not support.any() or not np.isfinite(volume).all():
-            raise ValueError('PLUS 灰度体缺少有效插值支撑或包含非有限灰度')
         x, y, z = np.ogrid[:grid.size[0], :grid.size[1], :grid.size[2]]
         ox, oy, oz = grid.origin
         truth = signal(ox + x*grid.spacing, oy + y*grid.spacing, oz + z*grid.spacing).transpose(2, 1, 0)
