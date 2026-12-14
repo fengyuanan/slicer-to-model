@@ -1,0 +1,8 @@
+{
+  "interp_spacing_mm": 0.5,
+  "smooth_sigma_mm": 0.8,
+  "eval_voxel_mm": 0.5,
+  "surface_tol_mm": 1.0,
+  "slicer_reference_dir": null,
+  "slicer_coord_system": "ras"
+}

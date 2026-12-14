@@ -1,0 +1,9 @@
+{
+  "normal_radius_mm": 1.5,
+  "in_plane_radius_mm": 1.5,
+  "spacing_factor": 1.1,
+  "min_radius_mm": 0.75,
+  "max_radius_mm": 3.0,
+  "edge_strength": 0.0,
+  "density_strength": 0.0
+}
