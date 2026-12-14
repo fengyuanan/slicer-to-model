@@ -31,7 +31,7 @@ class SegmentationMeshTests(unittest.TestCase):
         nodule = (z - 12)**2 + (y - 12)**2 + (x - 15)**2 <= 3**2
         masks = dict(thyroid=thyroid, nodule=nodule, carotid=np.zeros(self.shape, dtype=bool))
         with patch('ultrasound.segmentation.field_mesh', wraps=field_mesh) as extract:
-            export_masks(self.run_dir, masks, 'synthetic', self.output, 'A', 0, .5)
+            export_masks(self.run_dir, masks, 'synthetic', self.output, branch='A', reduction=.5)
         self.assertEqual(extract.call_count, 2)
 
         structures = read_json(self.output / 'structures.json')['structures']
@@ -67,7 +67,7 @@ class SegmentationMeshTests(unittest.TestCase):
             return mesh.connectivity('largest', label_regions=False)
 
         with patch.object(pv.PolyData, 'decimate_pro', drop_small):
-            export_masks(self.run_dir, {'thyroid': mask}, 'synthetic', self.output, reduction=.5)
+            export_masks(self.run_dir, {'thyroid': mask}, 'synthetic', self.output, branch='A', reduction=.5)
         report = read_json(self.output / 'structures.json')['structures']['thyroid']['mesh_reduction']
         self.assertEqual(report['status'], 'fallback_raw')
         self.assertEqual(report['reason'], 'component_topology_changed')
@@ -76,7 +76,7 @@ class SegmentationMeshTests(unittest.TestCase):
         self.assertEqual(raw_path.read_bytes(), (self.output / 'thyroid.stl').read_bytes())
 
     def test_removed_taubin_is_rejected_before_writing(self):
-        with self.assertRaisesRegex(ValueError, 'Taubin'):
+        with self.assertRaisesRegex(TypeError, 'smooth_iterations'):
             export_masks(self.run_dir, {}, 'synthetic', self.output, smooth_iterations=1)
         self.assertFalse(self.output.exists())
 

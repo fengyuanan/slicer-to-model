@@ -1,3 +1,5 @@
+from os.path import relpath
+from pathlib import Path
 from shutil import copyfile
 from time import perf_counter
 
@@ -12,6 +14,15 @@ from core.surface_distance import SAMPLE_SEED, SAMPLES_PER_DIRECTION, sample_to_
 
 
 LABELS = {'thyroid': 1, 'nodule': 2, 'carotid': 3, 'jugular': 4, 'trachea': 5, 'esophagus': 6}
+
+
+def _relative_path(path, directory):
+    # Windows 跨盘来源保留绝对路径，同盘来源随交付目录使用相对路径。
+    path, directory = Path(path).resolve(), Path(directory).resolve()
+    try:
+        return Path(relpath(path, directory)).as_posix()
+    except ValueError:
+        return str(path)
 
 
 def _mesh_topology(mesh):
@@ -72,12 +83,10 @@ def _reduce_mesh(raw, reduction, report):
     return candidate if report['status'] == 'reduced' else raw
 
 
-def export_masks(run, masks, source, output, branch='A', smooth_iterations=0, reduction=0., *,
+def export_masks(run, masks, source, output, branch='B', reduction=0., *,
                  coverage_path=None, validation_status=None, coordinate_frame='W',
-                 coverage_paths=None, probability_paths=None):
-    # 旧调用方仍按位置传 0，待 CLI 与重建入口一并迁移后移除参数。
-    if smooth_iterations != 0:
-        raise ValueError('超声网格已移除 Taubin 平滑，请省略平滑设置或传 0')
+                 coverage_paths=None, probability_paths=None, weight_paths=None, provenance=None):
+    """统一导出独立二值掩膜，每类文件及来源清单均相对 structures.json 所在目录。"""
     if not 0 <= reduction < 1:
         raise ValueError('删面比例须在 [0,1)')
     coverage_path = coverage_path or run/f'coverage_{branch}.mha'
@@ -87,8 +96,11 @@ def export_masks(run, masks, source, output, branch='A', smooth_iterations=0, re
         raise ValueError('覆盖图和灰度体须使用同一物理网格')
     coverage_paths = coverage_paths or {}
     probability_paths = probability_paths or {}
+    weight_paths = weight_paths or {}
+    provenance = provenance or {}
     shared_coverage = sitk.GetArrayFromImage(coverage_image).astype(bool)
     output.mkdir(parents=True, exist_ok=False)
+    write_image(output/'coverage.mha', shared_coverage.astype(np.uint8), coverage_image)
     affine = image_affine(coverage_image)
     voxel_volume = np.prod(coverage_image.GetSpacing())
     records = {k: dict(id=v, status='unverified') for k, v in LABELS.items()}
@@ -106,10 +118,7 @@ def export_masks(run, masks, source, output, branch='A', smooth_iterations=0, re
             image = sitk.ReadImage(str(value))
             if not image.IsSameImageGeometryAs(coverage_image):
                 raise ValueError(f'{name} 掩膜和灰度体须使用同一物理网格')
-            pixels = sitk.GetArrayFromImage(image)
-            if not np.isin(pixels, [0, 1, 255]).all():
-                raise ValueError(f'{name} 需要独立二值 mask')
-            mask = pixels != 0
+            mask = sitk.GetArrayFromImage(image)
         if mask.shape != coverage.shape or not np.isin(mask, [0, 1, 255]).all():
             raise ValueError(f'{name} 需要同一网格上的独立二值 mask')
         mask = mask != 0
@@ -125,11 +134,24 @@ def export_masks(run, masks, source, output, branch='A', smooth_iterations=0, re
                    outside_coverage_voxels=outside, mask=f'{name}.mha',
                    status='empty_in_coverage' if coverage.any() else 'unobserved',
                    coverage=f'{name}_coverage.mha', observed_voxels=int(coverage.sum()))
-        if name in probability_paths:
-            probability_path = probability_paths[name]
-            if not sitk.ReadImage(str(probability_path)).IsSameImageGeometryAs(coverage_image):
-                raise ValueError(f'{name} 概率和灰度体须使用同一物理网格')
-            rec['probability'] = str(probability_path.resolve())
+        for field, paths in (('probability', probability_paths), ('weight', weight_paths)):
+            if name in paths:
+                path = paths[name]
+                image = sitk.ReadImage(str(path))
+                if not image.IsSameImageGeometryAs(coverage_image):
+                    raise ValueError(f'{name} {field} 和灰度体须使用同一物理网格')
+                rec[field] = f'{name}_{field}.mha'
+                sitk.WriteImage(image, str(output/rec[field]), True)
+        details = {'source': rec['source'], 'validation_status': validation, **provenance.get(name, {})}
+        if not isinstance(value, np.ndarray):
+            details['input_mask'] = _relative_path(value, output)
+        if details.get('status') == 'no_source_match':
+            rec['status'] = 'no_source_match'
+        if 'label_status' in details:
+            rec['label_status'] = details['label_status']
+        details.update({key: rec[key] for key in ('coverage', 'probability', 'weight') if key in rec})
+        rec['provenance'] = f'{name}_source.json'
+        write_json(output/rec['provenance'], details)
         count, center, box = mask_geometry(mask, affine)
         if not count:
             continue
@@ -159,6 +181,6 @@ def export_masks(run, masks, source, output, branch='A', smooth_iterations=0, re
     write_json(output/'structures.json', dict(branch=branch, units='mm', coordinate_frame=coordinate_frame,
                mesh_coordinates=f'numeric {coordinate_frame} XYZ; same as MHA physical coordinates',
                slicer_stl_import='LPS (numerical storage convention only)', masks='independent binary, overlap allowed',
-               coverage=str(coverage_path.resolve()),
+               coverage='coverage.mha',
                decimate_reduction=reduction, structures=records))
     return output/'structures.json'

@@ -1,13 +1,18 @@
+import inspect
+from pathlib import Path
+from shutil import copytree
 import unittest
+from unittest.mock import patch
 
 import h5py
 import numpy as np
 import SimpleITK as sitk
 
-from core.io import read_json
+from core.io import digest, read_json
+from core.mesh import field_mesh
 from core.spatial import image_affine
 from tests import FileTestCase
-from ultrasound.probability import frame_key, fuse_on_grid
+from ultrasound.probability import frame_key, fuse_on_grid, matching_probability, write_phantom_predictions
 from ultrasound.segmentation import export_masks
 
 
@@ -89,28 +94,45 @@ class ProbabilityGridTests(FileTestCase):
         inputs = [self.write_predictions('thyroid-a', records[0]),
                   self.write_predictions('thyroid-b', records[1]),
                   self.write_predictions('nodule', records[0], label='nodule')]
-        path = fuse_on_grid(run, inputs, records, self.root/'fusion')
+        with patch('ultrasound.segmentation.field_mesh', wraps=field_mesh) as extract:
+            path = fuse_on_grid(run, inputs, records, self.root/'fusion', branch='B', reduction=.5)
+        self.assertEqual(extract.call_count, 2)
         result = read_json(path)
-        masks, coverages, probabilities = {}, {}, {}
+        masks, coverages, probabilities, weights = {}, {}, {}, {}
         for label in ('thyroid', 'nodule'):
             rec = result['structures'][label]
             masks[label] = path.parent/rec['mask']
             coverages[label] = self.root/'fusion'/f'{label}_coverage.mha'
             probabilities[label] = self.root/'fusion'/f'{label}_probability.mha'
+            weights[label] = self.root/'fusion'/f'{label}_weight.mha'
             image = sitk.ReadImage(str(masks[label]))
             self.assertTrue(image.IsSameImageGeometryAs(reference))
             self.assertTrue(sitk.GetArrayFromImage(image)[2, 2, 2])
             np.testing.assert_allclose(rec['center_xyz_mm'][:2], reference.TransformIndexToPhysicalPoint((2, 2, 2))[:2])
         self.assertGreater(result['structures']['thyroid']['observed_voxels'],
                            result['structures']['nodule']['observed_voxels'])
-        direct = export_masks(run, masks, 'synthetic 3D labels', self.root/'direct', branch='B',
-                              coverage_paths=coverages, probability_paths=probabilities)
+        with patch('ultrasound.segmentation.field_mesh', wraps=field_mesh) as extract:
+            direct = export_masks(run, masks, 'synthetic 3D labels', self.root/'direct', branch='B', reduction=.5,
+                                  coverage_paths=coverages, probability_paths=probabilities, weight_paths=weights)
+        self.assertEqual(extract.call_count, 2)
         direct_records = read_json(direct)['structures']
         for label in ('thyroid', 'nodule'):
             direct_coverage = sitk.ReadImage(str(direct.parent/direct_records[label]['coverage']))
             fused_coverage = sitk.ReadImage(str(path.parent/result['structures'][label]['coverage']))
             np.testing.assert_array_equal(sitk.GetArrayFromImage(direct_coverage), sitk.GetArrayFromImage(fused_coverage))
             self.assertEqual(direct_records[label]['voxel_volume_mm3'], result['structures'][label]['voxel_volume_mm3'])
+        # 单独复制结构目录，按每类字段回读，不依赖原来的概率或覆盖目录。
+        for index, structures in enumerate((path, direct)):
+            clone = self.root/f'portable-{index}'
+            copytree(structures.parent, clone)
+            cloned = read_json(clone/'structures.json')
+            for label in ('thyroid', 'nodule'):
+                for field in ('mask', 'raw_stl', 'stl', 'coverage', 'probability', 'weight', 'provenance'):
+                    relative = Path(cloned['structures'][label][field])
+                    self.assertFalse(relative.is_absolute())
+                    self.assertEqual(digest(clone/relative), digest(structures.parent/relative))
+                source = read_json(clone/cloned['structures'][label]['provenance'])
+                self.assertEqual(source['source'], cloned['structures'][label]['source'])
 
     def test_missing_class_is_unobserved_and_invalid_inputs_fail(self):
         run, reference, records = self.make_run()
@@ -118,6 +140,7 @@ class ProbabilityGridTests(FileTestCase):
         path = fuse_on_grid(run, [missing], records, self.root/'unknown')
         rec = read_json(path)['structures']['thyroid']
         self.assertEqual(rec['status'], 'unobserved')
+        self.assertEqual(rec['label_status'], 'missing_labels')
         self.assertEqual(rec['observed_voxels'], 0)
         self.assertNotIn('stl', rec)
         bad = self.write_predictions('bad-empty', records[0], state='reviewed_empty')
@@ -162,6 +185,83 @@ class ProbabilityGridTests(FileTestCase):
         probability = sitk.GetArrayFromImage(sitk.ReadImage(str(folder/'thyroid_probability.mha')))
         np.testing.assert_array_equal(probability, coverage)
         self.assertTrue(read_json(result)['structures']['thyroid']['touches_unknown'])
+
+    def test_no_source_match_is_distinct_from_missing_and_reviewed_empty(self):
+        run, _, records = self.make_run()
+        for field, wrong in (('source_sha256', 'c'*64), ('sweep_id', 3), ('frame_id', 600)):
+            with self.subTest(field=field):
+                mismatched = dict(records[0], **{field: wrong})
+                path = self.write_predictions(f'wrong-{field}', mismatched)
+                out = self.root/f'unmatched-{field}'
+                structures = fuse_on_grid(run, [path], records, out, branch='B', reduction=0.)
+                rec = read_json(structures)['structures']['thyroid']
+                report = read_json(out/'fusion.json')['classes']['thyroid']
+                self.assertEqual(rec['status'], 'no_source_match')
+                self.assertEqual(report['status'], 'no_source_match')
+                self.assertEqual(report['source_matched_frames'], 0)
+                self.assertEqual(len(report['unmatched_frames']), 1)
+                self.assertEqual(report['used_frames'], [])
+        reviewed = self.write_predictions('reviewed', records[0], state='reviewed_empty', value=0.)
+        with patch('ultrasound.segmentation.field_mesh', wraps=field_mesh) as extract:
+            structures = fuse_on_grid(run, [reviewed], records, self.root/'reviewed')
+        self.assertEqual(extract.call_count, 0)
+        self.assertEqual(read_json(structures)['structures']['thyroid']['status'], 'empty_in_coverage')
+
+    def test_local_preview_explicit_branch_a_uses_local_transform(self):
+        run, _, records = self.make_run()
+        (run/'volume_B.mha').rename(run/'volume_A.mha')
+        (run/'coverage_B.mha').rename(run/'coverage_A.mha')
+        for record in records:
+            record['T_local_from_cropped_pixel'] = record.pop('T_W_from_cropped_pixel')
+        path = self.write_predictions('local', records[0])
+        structures = fuse_on_grid(run, [path], records, self.root/'local', branch='A',
+                                  reduction=0., coordinate_frame='local')
+        result = read_json(structures)
+        self.assertEqual(result['branch'], 'A')
+        self.assertEqual(result['coordinate_frame'], 'local')
+        self.assertIn('bbox_local_mm', result['structures']['thyroid'])
+        self.assertNotIn('bbox_world_mm', result['structures']['thyroid'])
+
+    def test_public_signatures_and_retained_prediction_helpers(self):
+        import ultrasound.probability as probability_module
+        from ultrasound.phantom import synthetic_sweep
+
+        self.assertFalse(hasattr(probability_module, 'fuse_predictions'))
+        for function in (export_masks, fuse_on_grid):
+            signature = inspect.signature(function)
+            self.assertNotIn('smooth_iterations', signature.parameters)
+            self.assertEqual(signature.parameters['branch'].default, 'B')
+            self.assertIn('reduction', signature.parameters)
+        self.assertEqual(list(inspect.signature(export_masks).parameters)[:4], ['run', 'masks', 'source', 'output'])
+        self.assertEqual(list(inspect.signature(fuse_on_grid).parameters)[:4],
+                         ['run', 'predictions', 'frame_records', 'output'])
+        sweep, _ = synthetic_sweep(3)
+        matrices = sweep.end_poses @ sweep.geometry.cropped_affine
+        path = self.root/'analytic.h5'
+        write_phantom_predictions(path, sweep, matrices, label='nodule')
+        with h5py.File(path, 'r') as source:
+            pixels = matching_probability(source, 'synthetic_source', sweep.metadata['synthetic_source'],
+                                           sweep.sweep_id, sweep.geometry.shape, sweep.geometry.first_row)
+            self.assertEqual(pixels.shape, (3, *sweep.geometry.shape))
+            with self.assertRaisesRegex(ValueError, '来源'):
+                matching_probability(source, 'synthetic_source', 'wrong', sweep.sweep_id,
+                                     sweep.geometry.shape, sweep.geometry.first_row)
+
+    def test_3d_mask_probability_and_weight_misalignment_are_rejected(self):
+        run, reference, _ = self.make_run(rotated=True)
+        shifted = sitk.Image(reference)
+        shifted.SetOrigin((9., 16., 32.))
+        path = self.root/'shifted.mha'
+        sitk.WriteImage(shifted, str(path))
+        mask = np.zeros((5, 5, 5), np.uint8)
+        mask[2, 2, 2] = 1
+        for field in ('mask', 'probability_paths', 'weight_paths'):
+            with self.subTest(field=field):
+                masks = {'thyroid': path if field == 'mask' else mask}
+                options = {} if field == 'mask' else {field: {'thyroid': path}}
+                with self.assertRaisesRegex(ValueError, '物理网格'):
+                    export_masks(run, masks, 'synthetic fixture', self.root/f'bad-{field}',
+                                 branch='B', reduction=0., **options)
 
 
 if __name__ == '__main__':
