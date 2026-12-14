@@ -4,12 +4,13 @@ import hashlib
 import json
 from pathlib import Path
 import tempfile
+from unittest.mock import patch
 
 import numpy as np
 import SimpleITK as sitk
 
 from ultrasound.optimization import (PlusBaseline, image_grid, load_plus_run, optimize,
-                                     verify_plus_passthrough)
+                                     file_record, verify_plus_passthrough)
 
 
 class OptimizationTests(unittest.TestCase):
@@ -232,3 +233,174 @@ class PlusRunOptimizationTests(unittest.TestCase):
         self.assertEqual(before, {path.name: path.read_bytes() for path in self.source.iterdir()})
         with self.assertRaises(FileExistsError):
             verify_plus_passthrough(self.path, out)
+
+
+class MultiSegmentOptimizationTests(unittest.TestCase):
+    def setUp(self):
+        outputs = Path(__file__).resolve().parents[1] / 'outputs'
+        outputs.mkdir(exist_ok=True)
+        temporary = tempfile.TemporaryDirectory(prefix='optimization-multi-test-', dir=outputs)
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.path = self.root / 'manifest.json'
+        image = sitk.GetImageFromArray(np.arange(8, dtype=np.float32).reshape(2, 2, 2))
+        support = sitk.Cast(image >= 0, sitk.sitkUInt8)
+        files = dict(grayscale='gray.mha', weight='weight.mha', interpolation_support='support.mha',
+                     direct_sampling='direct.mha', sequence='sequence.mha',
+                     sequence_index='index.json', frame_transforms='transforms.npz')
+        for name in ('grayscale', 'weight', 'interpolation_support', 'direct_sampling'):
+            sitk.WriteImage(image if name == 'grayscale' else support, str(self.root / files[name]), True)
+        reference = dict(source=dict(kind='analytic fixture'), calibration=dict(source='known fixture geometry'),
+                         source_frames=4, used_frames=[0, 2, 3], holdout_frames=[1])
+        ref = self.root / 'reference.json'
+        ref.write_text(json.dumps(reference), encoding='utf-8')
+        sources, partitions, rows = [], [], []
+        sequence = ['DimSize = 2 2 3']
+        for segment_id in range(2):
+            times = [segment_id * 2., segment_id * 2. + 1.]
+            chosen = [True, segment_id == 1]
+            source_path = self.root / f'source_{segment_id}.mha'
+            source_header = ['DimSize = 2 2 2']
+            for j in range(2):
+                prefix = f'Seq_Frame{j:04d}_'
+                source_header.extend([prefix+f'SourceFrameId = {j}', prefix+f'Timestamp = {times[j]}',
+                                      prefix+'ImageStatus = OK', prefix+'ImageToReferenceTransformStatus = OK',
+                                      prefix+'ImageToReferenceTransform = 1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1'])
+            source_path.write_text('\n'.join(source_header+['ElementDataFile = LOCAL', '']), encoding='ascii')
+            digest = hashlib.sha256(source_path.read_bytes()).hexdigest()
+            source = dict(segment_index=segment_id, source_file=str(source_path), source_sha256=digest,
+                          input_file_sha256=digest, sweep_id=0, source_frames=2, selected_frames=sum(chosen),
+                          T_W_from_reference=np.eye(4).tolist())
+            sources.append(source)
+            partitions.append(dict(segment_index=segment_id, file=source_path.name, local_frame_ids=[0, 1],
+                                   parent_frame_ids=[segment_id*2, segment_id*2+1], source_times_s=times,
+                                   heldout_local_ids=[] if segment_id else [1]))
+            for j in range(2):
+                seq = sum(row['sequence_index'] is not None for row in rows) if chosen[j] else None
+                row = dict(source_file=str(source_path), source_sha256=digest, sweep_id=0, frame_id=j,
+                           timestamp_s=times[j], segment_index=segment_id, segment_frame_index=j,
+                           sequence_index=seq, exclusion_reason=None if chosen[j] else 'not_selected')
+                rows.append(row)
+                if chosen[j]:
+                    prefix = f'Seq_Frame{seq:04d}_'
+                    sequence.extend([prefix+f'SourceFrameId = {j}', prefix+'SourceSha256 = '+digest,
+                                     prefix+'SourceSweepId = 0', prefix+f'SourceSegmentIndex = {segment_id}',
+                                     prefix+f'Timestamp = {times[j]}', prefix+'ImageStatus = OK',
+                                     prefix+'ImageToReferenceTransformStatus = OK',
+                                     prefix+'ImageToReferenceTransform = 1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1'])
+        (self.root / 'sequence.mha').write_text('\n'.join(sequence+['ElementDataFile = LOCAL', '']), encoding='ascii')
+        self.index = dict(identity_fields=['source_sha256', 'sweep_id', 'frame_id'], sources=sources, frames=rows)
+        self.arrays = dict(frame_id=np.array([0, 1, 0, 1]), frame_time_s=np.arange(4, dtype=float),
+                           selected=np.array([True, False, True, True]), segment_index=np.array([0, 0, 1, 1]),
+                           T_W_from_cropped_pixel=np.repeat(np.eye(4)[None], 4, axis=0))
+        self.manifest = dict(status='passed', run_id='multi-fixture', geometry_source='known synthetic geometry',
+                             reference_manifest=str(ref), reference_sha256_before={str(ref): hashlib.sha256(ref.read_bytes()).hexdigest()},
+                             source_partitions=partitions,
+                             plus=dict(version='test', fused_frames=3, sequence_frames=3, files=files,
+                                       source_segments=sources, settings=dict(Interpolation='LINEAR'),
+                                       grid={**image_grid(image), 'reference_frame': 'Reference (W)',
+                                             'units': 'mm', 'array_order': 'zyx'},
+                                       observation=dict(interpolation_support='positive weight',
+                                                        direct_sampling='pixel center estimate', limitation='unknown validity')))
+        self.save_inputs()
+
+    def save_inputs(self):
+        self.path.write_text(json.dumps(self.manifest), encoding='utf-8')
+        (self.root / 'index.json').write_text(json.dumps(self.index), encoding='utf-8')
+        np.savez(self.root / 'transforms.npz', **self.arrays)
+
+    def test_accepts_local_duplicates_and_preserves_multi_provenance(self):
+        run = load_plus_run(self.path)
+        self.assertEqual(run.provenance['sequence_validation']['unique_source_keys'], 4)
+        self.assertEqual(run.provenance['sequence_validation']['repeated_local_frame_ids'], 2)
+        self.assertEqual(run.provenance['split']['holdout_parent_frame_ids'], [1])
+        self.assertEqual(run.provenance['sequence_index'], self.index)
+        self.assertEqual(run.provenance['source_segments'], self.manifest['plus']['source_segments'])
+        self.assertIsNone(run.baseline.valid_region)
+        self.assertNotIn('source', run.manifest)
+
+    def test_rejects_duplicate_compound_identity(self):
+        self.index['frames'][2]['source_sha256'] = self.index['frames'][0]['source_sha256']
+        self.save_inputs()
+        with self.assertRaisesRegex(ValueError, '联合帧标识'):
+            load_plus_run(self.path)
+
+    def test_rejects_changed_actual_selection_and_nonboolean_masks(self):
+        for selected in (np.array([True, True, False, True]), np.array([1, 0, 1, 1])):
+            with self.subTest(selected=selected.tolist()):
+                self.arrays['selected'] = selected
+                self.save_inputs()
+                with self.assertRaisesRegex(ValueError, '选择掩码|变换档案'):
+                    load_plus_run(self.path)
+
+    def test_rejects_wrong_index_order_and_heldout_sequence_entry(self):
+        for position, value in ((2, 0), (1, 1)):
+            with self.subTest(position=position):
+                old = self.index['frames'][position]['sequence_index']
+                self.index['frames'][position]['sequence_index'] = value
+                self.save_inputs()
+                with self.assertRaisesRegex(ValueError, '序列'):
+                    load_plus_run(self.path)
+                self.index['frames'][position]['sequence_index'] = old
+
+    def test_rejects_changed_archive_time_and_geometry(self):
+        for field in ('frame_time_s', 'T_W_from_cropped_pixel'):
+            with self.subTest(field=field):
+                old = self.arrays[field].copy()
+                self.arrays[field].flat[0] += 1
+                self.save_inputs()
+                with self.assertRaisesRegex(ValueError, '变换档案|已知几何'):
+                    load_plus_run(self.path)
+                self.arrays[field] = old
+
+    def test_rejects_mha_identity_time_transform_status_and_count_errors(self):
+        sequence = self.root / 'sequence.mha'
+        original = sequence.read_text(encoding='ascii')
+        changes = (('SourceFrameId = 0', 'SourceFrameId = 9'),
+                   ('SourceSha256 = ', 'SourceSha256 = forged'),
+                   ('SourceSweepId = 0', 'SourceSweepId = 1'),
+                   ('SourceSegmentIndex = 0', 'SourceSegmentIndex = 1'),
+                   ('Timestamp = 0.0', 'Timestamp = 0.5'),
+                   ('ImageToReferenceTransform = 1', 'ImageToReferenceTransform = 2'),
+                   ('ImageStatus = OK', 'ImageStatus = INVALID'), ('DimSize = 2 2 3', 'DimSize = 2 2 4'))
+        for before, after in changes:
+            with self.subTest(before=before):
+                sequence.write_text(original.replace(before, after, 1), encoding='ascii')
+                with self.assertRaisesRegex(ValueError, '多段'):
+                    load_plus_run(self.path)
+
+    def test_rejects_changed_parent_holdout_and_source_file_hash(self):
+        self.manifest['source_partitions'][0]['heldout_local_ids'] = [0]
+        self.save_inputs()
+        with self.assertRaisesRegex(ValueError, '选择掩码'):
+            load_plus_run(self.path)
+        self.manifest['source_partitions'][0]['heldout_local_ids'] = [1]
+        self.manifest['source_partitions'][0]['parent_frame_ids'] = [1, 0]
+        self.save_inputs()
+        with self.assertRaisesRegex(ValueError, '父帧划分'):
+            load_plus_run(self.path)
+        self.manifest['source_partitions'][0]['parent_frame_ids'] = [0, 1]
+        self.save_inputs()
+        (self.root / 'source_0.mha').write_bytes(b'changed source')
+        with self.assertRaisesRegex(ValueError, '哈希'):
+            load_plus_run(self.path)
+
+    def test_keeps_joint_keys_and_geometry_basis_in_three_state_report(self):
+        report_path = verify_plus_passthrough(self.path, self.root / 'result')
+        report = json.loads(report_path.read_text(encoding='utf-8'))
+        self.assertEqual(report['geometry_source'], self.manifest['geometry_source'])
+        self.assertEqual(report['sequence_index'], self.index)
+        self.assertEqual(report['split']['holdout_frames'][0]['frame_id'], 1)
+        self.assertEqual(report['reference_provenance']['calibration']['source'], 'known fixture geometry')
+        self.assertEqual([case['skip_reason'] for case in report['cases']],
+                         ['disabled', 'untrained', 'no_valid_weights'])
+        self.assertTrue(report['source_files_unchanged'])
+        self.assertNotIn('source', report)
+        for record in report['inputs'].values():
+            self.assertEqual(hashlib.sha256((report_path.parent / record['path']).read_bytes()).hexdigest(), record['sha256'])
+
+    def test_cross_drive_records_use_resolvable_absolute_paths(self):
+        with patch('ultrasound.optimization.os.path.relpath', side_effect=ValueError('different drives')):
+            record = file_record(self.path, self.root / 'result')
+        self.assertEqual(Path(record['path']), self.path.resolve())
+        self.assertEqual(record['sha256'], hashlib.sha256(self.path.read_bytes()).hexdigest())

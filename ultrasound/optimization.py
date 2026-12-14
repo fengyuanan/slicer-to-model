@@ -74,6 +74,7 @@ class PlusRun:
     baseline: PlusBaseline
     manifest: dict
     files: dict[str, Path]
+    provenance: dict
 
 
 def image_grid(image):
@@ -82,23 +83,169 @@ def image_grid(image):
                 direction=np.asarray(image.GetDirection()).reshape(3, 3).tolist())
 
 
+def read_sequence_header(path):
+    header = {}
+    with path.open('rb') as stream:
+        for line in stream:
+            key, separator, value = line.decode('ascii').strip().partition(' = ')
+            if not separator:
+                continue
+            header[key] = value
+            if key == 'ElementDataFile':
+                return header
+    raise ValueError('PLUS 序列缺少 MHA 数据段')
+
+
+def load_multisegment_provenance(manifest, files, header):
+    """核对 B 已知几何多段格式，联合标识允许不同来源有同号局部帧。"""
+    if not manifest['geometry_source']:
+        raise ValueError('多段清单缺少几何依据')
+    index = json.loads(files['sequence_index'].read_text(encoding='utf-8'))
+    sources, partitions = manifest['plus']['source_segments'], manifest['source_partitions']
+    rows = index['frames']
+    identity = ['source_sha256', 'sweep_id', 'frame_id']
+    keys = [tuple(row[key] for key in identity) for row in rows]
+    if (index['identity_fields'] != identity or index['sources'] != sources
+            or not sources or len(sources) != len(partitions) or len(set(keys)) != len(keys)):
+        raise ValueError('多段源记录或联合帧标识不一致/重复')
+    with np.load(files['frame_transforms'], allow_pickle=False) as archive:
+        frames = {key: archive[key] for key in
+                  ('frame_id', 'frame_time_s', 'selected', 'segment_index', 'T_W_from_cropped_pixel')}
+    count = len(rows)
+    selected = frames['selected']
+    matrices = frames['T_W_from_cropped_pixel']
+    if (any(frames[key].shape != (count,) for key in
+            ('frame_id', 'frame_time_s', 'selected', 'segment_index'))
+            or selected.dtype != np.dtype(bool) or matrices.shape != (count, 4, 4)
+            or not np.isfinite(matrices).all()
+            or not np.array_equal(frames['frame_id'], [row['frame_id'] for row in rows])
+            or not np.array_equal(frames['segment_index'], [row['segment_index'] for row in rows])
+            or not np.array_equal(frames['frame_time_s'], [row['timestamp_s'] for row in rows])
+            or not np.isfinite(frames['frame_time_s']).all()):
+        raise ValueError('多段变换档案与来源索引不一致')
+    reference_path = files['manifest'].parent / manifest['reference_manifest']
+    files['reference_manifest'] = reference_path
+    reference = json.loads(reference_path.read_text(encoding='utf-8'))
+    expected_hash = manifest['reference_sha256_before'][str(reference_path)]
+    if file_record(reference_path, reference_path.parent)['sha256'] != expected_hash:
+        raise ValueError('多段引用的单段基线清单哈希不一致')
+    parent_ids, parent_selected = [], []
+    offset = 0
+    max_time_error, max_matrix_error = 0., 0.
+    for segment_id, (source, part) in enumerate(zip(sources, partitions)):
+        n = source['source_frames']
+        block = rows[offset:offset+n]
+        local_ids = part['local_frame_ids']
+        heldout = part['heldout_local_ids']
+        source_path = files['manifest'].parent / part['file']
+        if (source['segment_index'] != segment_id or part['segment_index'] != segment_id
+                or len(block) != n or len(local_ids) != n or len(set(local_ids)) != n
+                or len(part['parent_frame_ids']) != n or len(part['source_times_s']) != n
+                or len(set(heldout)) != len(heldout) or not set(heldout) <= set(local_ids)
+                or source_path.resolve() != Path(source['source_file']).resolve()
+                or file_record(source_path, source_path.parent)['sha256'] != source['input_file_sha256']):
+            raise ValueError('多段源分区、文件路径或实际输入哈希不一致')
+        files[f'source_segment_{segment_id}'] = source_path
+        source_header = read_sequence_header(source_path)
+        transform = np.asarray(source['T_W_from_reference'], dtype=float)
+        if (transform.shape != (4, 4) or not np.isfinite(transform).all()
+                or not np.allclose(transform[3], [0, 0, 0, 1], rtol=0, atol=1e-12)
+                or not np.allclose(transform[:3, :3].T @ transform[:3, :3], np.eye(3), rtol=0, atol=1e-10)
+                or not np.isclose(np.linalg.det(transform[:3, :3]), 1, rtol=0, atol=1e-10)
+                or int(source_header['DimSize'].split()[-1]) != n
+                or source_header['DimSize'].split()[:2] != header['DimSize'].split()[:2]):
+            raise ValueError('多段已知刚体变换或源序列尺寸不一致')
+        chosen = np.asarray([frame_id not in heldout for frame_id in local_ids])
+        if (not np.array_equal(selected[offset:offset+n], chosen)
+                or source['selected_frames'] != int(chosen.sum())):
+            raise ValueError('多段实际选择掩码与留出分区不一致')
+        for j, row in enumerate(block):
+            prefix = f'Seq_Frame{j:04d}_'
+            if (row['segment_index'] != segment_id or row['segment_frame_index'] != j
+                    or row['source_sha256'] != source['source_sha256'] or row['sweep_id'] != source['sweep_id']
+                    or Path(row['source_file']).resolve() != source_path.resolve()
+                    or row['frame_id'] != local_ids[j] or row['timestamp_s'] != part['source_times_s'][j]
+                    or int(source_header[prefix+'SourceFrameId']) != row['frame_id']
+                    or source_header[prefix+'ImageStatus'] != 'OK'
+                    or source_header[prefix+'ImageToReferenceTransformStatus'] != 'OK'
+                    or (chosen[j] and row['exclusion_reason'] is not None)
+                    or (not chosen[j] and not row['exclusion_reason'])):
+                raise ValueError('多段来源索引与源序列头不一致')
+            time_error = abs(float(source_header[prefix+'Timestamp']) - row['timestamp_s'])
+            local_matrix = np.fromstring(source_header[prefix+'ImageToReferenceTransform'], sep=' ').reshape(4, 4)
+            world_matrix = transform @ local_matrix
+            if (time_error > 5.1e-13
+                    or not np.allclose(world_matrix, matrices[offset+j], rtol=0, atol=1e-12)):
+                raise ValueError('多段源时间或已知几何变换与档案不一致')
+            max_time_error = max(max_time_error, time_error)
+            max_matrix_error = max(max_matrix_error, float(np.max(np.abs(world_matrix-matrices[offset+j]))))
+        parent_ids.extend(part['parent_frame_ids'])
+        parent_selected.extend(chosen.tolist())
+        offset += n
+    if (offset != count or len(set(parent_ids)) != count
+            or sorted(parent_ids) != list(range(reference['source_frames']))
+            or [i for i, keep in zip(parent_ids, parent_selected) if keep] != reference['used_frames']
+            or [i for i, keep in zip(parent_ids, parent_selected) if not keep] != reference['holdout_frames']):
+        raise ValueError('多段父帧划分与冻结基线留出集不一致')
+    used_rows, heldout_rows = [], []
+    for i, row in enumerate(rows):
+        if not selected[i]:
+            if row['sequence_index'] is not None:
+                raise ValueError('多段留出帧进入了序列索引')
+            heldout_rows.append(row)
+            continue
+        sequence_id = len(used_rows)
+        prefix = f'Seq_Frame{sequence_id:04d}_'
+        if (row['sequence_index'] != sequence_id or int(header[prefix+'SourceFrameId']) != row['frame_id']
+                or header[prefix+'SourceSha256'] != row['source_sha256']
+                or int(header[prefix+'SourceSweepId']) != row['sweep_id']
+                or int(header[prefix+'SourceSegmentIndex']) != row['segment_index']
+                or header[prefix+'ImageStatus'] != 'OK'
+                or header[prefix+'ImageToReferenceTransformStatus'] != 'OK'):
+            raise ValueError('多段融合序列联合标识、顺序或帧状态不一致')
+        time_error = abs(float(header[prefix+'Timestamp']) - row['timestamp_s'])
+        matrix = np.fromstring(header[prefix+'ImageToReferenceTransform'], sep=' ').reshape(4, 4)
+        if time_error > 5.1e-13 or not np.allclose(matrix, matrices[i], rtol=0, atol=1e-12):
+            raise ValueError('多段融合序列时间或变换不一致')
+        max_time_error = max(max_time_error, time_error)
+        max_matrix_error = max(max_matrix_error, float(np.max(np.abs(matrix-matrices[i]))))
+        used_rows.append(row)
+    if (len(used_rows) != manifest['plus']['fused_frames']
+            or len(used_rows) != manifest['plus']['sequence_frames']
+            or int(header['DimSize'].split()[-1]) != len(used_rows)):
+        raise ValueError('多段实际融合帧数不一致')
+    return dict(geometry_source=manifest['geometry_source'], source_partitions=partitions,
+                source_segments=sources, sequence_index=index,
+                reference_provenance=dict(source=reference['source'], calibration=reference['calibration']),
+                split=dict(source_frames=count, used_frames=used_rows, holdout_frames=heldout_rows,
+                           used_parent_frame_ids=reference['used_frames'], holdout_parent_frame_ids=reference['holdout_frames']),
+                sequence_validation=dict(unique_source_keys=len(set(keys)),
+                                         repeated_local_frame_ids=count-len(set(row['frame_id'] for row in rows)),
+                                         max_timestamp_error_s=max_time_error, max_matrix_element_error=max_matrix_error))
+
+
 def load_plus_run(manifest_path) -> PlusRun:
     """读取 B 独立重建清单及原件，严格核对实际网格、覆盖口径和帧划分。
 
     direct_sampling 仅进入 direct_sampling_estimate。真实有效范围和已确认
-    直接观测保持 None。清单里的 observation 和 calibration 原样保留供回查。
+    直接观测保持 None。provenance 保留单段来源/标定或多段联合索引、几何依据
+    和冻结参考的来源/标定。多段依据 sequence_index 走独立校验，不回退单段。
     """
     path = Path(manifest_path).resolve()
     manifest = json.loads(path.read_text(encoding='utf-8'))
     plus = manifest['plus']
-    if (manifest['status'] != 'passed' or not manifest['run_id'] or not manifest['source']
-            or not manifest['calibration'].get('source') or not plus['version']):
-        raise ValueError('PLUS 清单缺少成功状态、运行标识、来源、标定来源或版本')
+    if manifest['status'] != 'passed' or not manifest['run_id'] or not plus['version']:
+        raise ValueError('PLUS 清单缺少成功状态、运行标识或版本')
     observation = plus['observation']
     if not all(observation.get(key) for key in ('interpolation_support', 'direct_sampling', 'limitation')):
         raise ValueError('PLUS 清单须声明插值支撑、直接采样估计及其限制')
     files = {name: path.parent / value for name, value in plus['files'].items()}
-    files.update(manifest=path, frame_transforms=path.parent / manifest['frame_transforms'])
+    files['manifest'] = path
+    multiple = 'sequence_index' in files
+    if not multiple:
+        if not manifest['source'] or not manifest['calibration'].get('source'):
+            raise ValueError('PLUS 单段清单缺少来源或标定来源')
+        files['frame_transforms'] = path.parent / manifest['frame_transforms']
     images = {name: sitk.ReadImage(str(files[name])) for name in
               ('grayscale', 'weight', 'interpolation_support', 'direct_sampling')}
     grid = plus['grid']
@@ -121,6 +268,10 @@ def load_plus_run(manifest_path) -> PlusRun:
     if not np.array_equal(arrays['interpolation_support'], arrays['weight'] > 0):
         raise ValueError('插值支撑与正 PLUS 累积权重不一致')
 
+    header = read_sequence_header(files['sequence'])
+    if multiple:
+        provenance = load_multisegment_provenance(manifest, files, header)
+        return PlusRun(baseline, manifest, files, provenance)
     used, holdout = manifest['used_frames'], manifest['holdout_frames']
     all_ids = used + holdout
     if (len(set(all_ids)) != len(all_ids)
@@ -134,26 +285,23 @@ def load_plus_run(manifest_path) -> PlusRun:
                 or not np.all(transforms['valid_pose'][transforms['selected']])):
             raise ValueError('PLUS 帧变换记录与清单划分不一致')
     # 帧划分同时核对实际 PLUS 序列头，避免仅清单与变换档案彼此一致。
-    header = {}
-    with files['sequence'].open('rb') as stream:
-        for line in stream:
-            key, separator, value = line.decode('ascii').strip().partition(' = ')
-            if not separator:
-                continue
-            header[key] = value
-            if key == 'ElementDataFile':
-                break
     sequence_ids = [int(header[f'Seq_Frame{i:04d}_SourceFrameId']) for i in range(len(used))]
     if sequence_ids != used or int(header['DimSize'].split()[-1]) != len(used):
         raise ValueError('PLUS 序列源帧与清单划分不一致')
-    return PlusRun(baseline, manifest, files)
+    provenance = dict(source=manifest['source'], calibration=manifest['calibration'],
+                      split={key: manifest[key] for key in ('source_frames', 'used_frames', 'holdout_frames')})
+    return PlusRun(baseline, manifest, files, provenance)
 
 
 def file_record(path, relative_to):
     with path.open('rb') as stream:
         digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-    return dict(path=Path(os.path.relpath(path, relative_to)).as_posix(), sha256=digest,
-                bytes=path.stat().st_size)
+    try:
+        recorded_path = Path(os.path.relpath(path, relative_to))
+    except ValueError:
+        # Windows 不同盘符没有相对路径，保留可直接解析的绝对路径。
+        recorded_path = path.resolve()
+    return dict(path=recorded_path.as_posix(), sha256=digest, bytes=path.stat().st_size)
 
 
 def verify_plus_passthrough(manifest_path, output_dir) -> Path:
@@ -215,10 +363,9 @@ def verify_plus_passthrough(manifest_path, output_dir) -> Path:
         raise ValueError('验证期间 PLUS 输入文件发生变化')
     manifest = run.manifest
     report = dict(status='passed', source_run_id=manifest['run_id'], inputs=inputs,
-                  source=manifest['source'], calibration=manifest['calibration'],
+                  **run.provenance,
                   plus_version=manifest['plus']['version'], settings=manifest['plus']['settings'],
                   grid={**grid, 'reference_frame': baseline.coordinate_system, 'units': 'mm', 'array_order': 'zyx'},
-                  split={key: manifest[key] for key in ('source_frames', 'used_frames', 'holdout_frames')},
                   observation=manifest['plus']['observation'], measured=counts,
                   valid_region=None, confirmed_direct_samples=None,
                   validity_reason='真实有效性未提供，直接采样图仅为像素中心最近体素分配估计',
