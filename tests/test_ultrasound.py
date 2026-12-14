@@ -1,4 +1,5 @@
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
@@ -9,7 +10,7 @@ from tests import FileTestCase
 from ultrasound.__main__ import main
 from ultrasound.phantom import synthetic_sweep
 from ultrasound.geometry import ImageGeometry, calibrated_poses, pose_quaternions, synchronize
-from ultrasound.reconstruction import Grid, compound, pixel_positions
+from ultrasound.reconstruction import pixel_positions
 
 
 class PoseTests(unittest.TestCase):
@@ -60,24 +61,20 @@ class PoseTests(unittest.TestCase):
         self.assertTrue(np.isnan(quaternions[1]).all())
 
 
-class CompoundingTests(unittest.TestCase):
-    def test_nearest_and_trilinear_weights_sums_and_means(self):
-        grid = Grid(np.zeros(3), (2, 2, 2), 1.)
-        matrix = np.eye(4)
-        matrix[:3, 3] = [0.25, 0.5, 0.75]
-        # 数组顺序为 z、y、x。八个权重的分母均为 32。
-        numerators = np.array([[[3, 1], [3, 1]], [[9, 3], [9, 3]]])
-        nearest = np.zeros((2, 2, 2))
-        nearest[1, 1, 0] = 1
-        for method, expected in (('nearest', nearest), ('linear', numerators / 32)):
-            with self.subTest(method=method):
-                volume, weights, total = compound([(0, np.array([[32.]]))], matrix[None], grid, method)
-                np.testing.assert_array_equal(weights, expected)
-                np.testing.assert_array_equal(total, expected * 32)
-                np.testing.assert_array_equal(volume, (expected > 0) * 32)
+class PlusEntryTests(FileTestCase):
+    def test_failed_plus_does_not_fall_back(self):
+        out = self.root / 'missing'
+        argv = ['ultrasound', 'demo', '--count', '5', '--plus', str(self.root / 'missing.exe'), '--out', str(out)]
+        with patch('sys.argv', argv), self.assertRaises(RuntimeError):
+            main()
+        self.assertEqual(read_json(out / 'manifest.json')['status'], 'failed')
+        self.assertTrue((out / 'plus.log').is_file())
+        self.assertFalse((out / 'volume_A.mha').exists())
 
 
 class CTResliceTests(FileTestCase):
+    @unittest.skipUnless(Path('data/ultrasound/plus-2.9.0/bin/VolumeReconstructor.exe').is_file(),
+                         '需要本地 PLUS 可执行程序')
     def test_off_center_target_and_unobserved_reference(self):
         ct, target, out = self.root / 'ct.mha', self.root / 'mask.mha', self.root / 'scan'
         mask = np.zeros((65, 25, 25), dtype=np.uint8)
@@ -89,7 +86,7 @@ class CTResliceTests(FileTestCase):
         sitk.WriteImage(image, str(target))
         write_image(ct, mask * 120, image)
         argv = ['ultrasound', 'demo', '--ct', str(ct), '--ct-mask', f'thyroid={target}',
-                '--out', str(out), '--count', '9', '--holdout', '1', '--method', 'nearest']
+                '--out', str(out), '--count', '9', '--holdout', '1']
         with patch('sys.argv', argv):
             main()
         manifest = read_json(out / 'manifest.json')
@@ -97,13 +94,14 @@ class CTResliceTests(FileTestCase):
         expected = sitk.Resample(image, truth, sitk.Transform(), sitk.sitkNearestNeighbor)
         np.testing.assert_array_equal(sitk.GetArrayFromImage(truth), sitk.GetArrayFromImage(expected))
         np.testing.assert_allclose(manifest['ct_target']['center_xyz_mm'], image.TransformIndexToPhysicalPoint((12, 10, 7)))
-        fusion = read_json(out / 'fused_A/fusion.json')
-        self.assertEqual(set(fusion['used_frame_ids']), set(manifest['used_frames']))
-        self.assertEqual(len(fusion['used_frame_ids']), 8)
-        ref = fusion['ct_reference']
+        fusion = read_json(out / 'fused/fusion.json')['classes']['thyroid']
+        used = [r['frame_id'] for r in fusion['used_frames']]
+        self.assertEqual(set(used), set(manifest['used_frames']))
+        self.assertEqual(len(used), 8)
+        ref = manifest['ct_reference']
         self.assertTrue(0 < ref['reference_coverage'] < 1)
         self.assertGreater(ref['observed']['dice'], ref['full_grid']['dice'])
-        self.assertTrue((out / 'fused_A/structures/thyroid.stl').is_file())
+        self.assertTrue((out / 'fused/structures/thyroid.stl').is_file())
 
     def test_misaligned_target_is_rejected(self):
         ct, target = self.root / 'ct.mha', self.root / 'mask.mha'

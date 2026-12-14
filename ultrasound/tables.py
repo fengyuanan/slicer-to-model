@@ -7,7 +7,7 @@ import SimpleITK as sitk
 from core.spatial import image_affine, mask_geometry
 
 
-def write_tables(package, manifest, records, branch):
+def write_tables(package, manifest, records):
     gray = sitk.ReadImage(str(package / 'grayscale.mha'))
     coverage = sitk.GetArrayFromImage(sitk.ReadImage(str(package / 'coverage.mha'))) != 0
     spacing = np.asarray(gray.GetSpacing())
@@ -15,18 +15,23 @@ def write_tables(package, manifest, records, branch):
     axes = affine[:3, :3]
     voxel_volume = abs(np.linalg.det(axes))
     slice_area = np.linalg.norm(np.cross(axes[:, 0], axes[:, 1]))
-    common = dict(case_id=manifest.get('case_id') or manifest.get('synthetic_source')
-                  or manifest.get('source_sha256') or manifest.get('local_sha256') or 'NA',
-                  sweep_id=manifest.get('sweep_id', 'NA'), run_id=manifest['run_id'])
+    common = dict(case_id=manifest['case_id'], sweep_id=manifest['sweep_id'], run_id=manifest['run_id'])
+    samples = sitk.ReadImage(str(package / manifest['direct_sampling']))
+    sampled = sitk.GetArrayViewFromImage(samples) != 0
+    opt = manifest['optimization']
+    plus = manifest['plus']
     calibration = manifest.get('calibration') or {}
-    runs = [dict(common, source=manifest.get('source') or manifest.get('synthetic_source') or 'NA',
+    runs = [dict(common, source=manifest['source'].get('file') or manifest['case_id'],
                  kind=manifest['kind'], calibration_source=calibration.get('source'),
                  coordinate_frame=records.get('coordinate_frame', 'W'),
                  calibration_rms_mm=None, calibration_max_error_mm=None,
-                 method=manifest.get('branch_fusion', {}).get(branch, manifest.get('fusion')),
-                 total_frames=manifest.get('selected_frames'),
-                 valid_pose_frames=manifest.get('frame_status', {}).get('ok'),
-                 fused_frames=len(manifest['used_frames']),
+                 plus_version=plus['version'], method=plus['settings']['Interpolation'],
+                 compounding=plus['settings']['CompoundingMode'], fill_holes=plus['settings']['FillHoles'],
+                 optimization_enabled=opt['enabled'], skip_reason=opt.get('skip_reason'),
+                 total_frames=manifest['source_frames'], valid_pose_frames=manifest['valid_pose_frames'],
+                 fused_frames=plus['fused_frames'], holdout_frames=len(manifest['holdout_frames']),
+                 direct_sampling_estimate_voxels=int(sampled.sum()), direct_sampling_estimate_fraction=float(sampled.mean()),
+                 prediction_voxels=opt.get('prediction_voxels'), prediction_fraction=opt.get('prediction_voxels', 0)/coverage.size,
                  size_x=gray.GetSize()[0], size_y=gray.GetSize()[1], size_z=gray.GetSize()[2],
                  spacing_x_mm=spacing[0], spacing_y_mm=spacing[1], spacing_z_mm=spacing[2],
                  supported_voxels=int(coverage.sum()), supported_fraction=float(coverage.mean()),
@@ -42,7 +47,10 @@ def write_tables(package, manifest, records, branch):
     for name, record in records['structures'].items():
         identity = dict(common, label=name, label_id=record['id'], instance_id=record.get('instance_id'))
         row = dict(identity, laterality=record.get('laterality'), mask=record.get('mask'),
-                   source=record.get('source'), status=record['status'],
+                   coverage=record['coverage'], provenance=record.get('provenance'),
+                   raw_stl=record.get('raw_stl'), stl=record.get('stl'),
+                   mesh_status=record.get('mesh_reduction', {}).get('status'),
+                   label_status=record.get('label_status'), source=record.get('source'), status=record['status'],
                    validation_status=record.get('validation_status', 'unverified'),
                    threshold=record.get('threshold'), voxel_count=None, volume_mm3=None, volume_ml=None,
                    center_x_mm=None, center_y_mm=None, center_z_mm=None,

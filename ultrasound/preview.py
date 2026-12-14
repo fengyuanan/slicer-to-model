@@ -3,8 +3,8 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from core.io import write_json
-from .probability import fuse_predictions, matching_probability
-from .reconstruction import Grid, reconstruct
+from .plus import reconstruct_plus
+from .probability import fuse_on_grid, matching_probability
 
 
 def image_plane(geometry):
@@ -41,7 +41,7 @@ def prepare_frame_review(transfer, sweep, predictions, source_id, local_from_pix
              model_source=model_source, sweep_id=sweep.sweep_id)
 
 
-def reconstruct_preview(out, sweep, local_from_pixel, local_digest, spacing):
+def reconstruct_preview(out, sweep, local_from_pixel, local_digest, spacing, plus):
     valid = sweep.reasons == 'ok'
     tracked = sweep.end_poses[valid]
     if len(tracked) < 2:
@@ -60,14 +60,9 @@ def reconstruct_preview(out, sweep, local_from_pixel, local_digest, spacing):
     matrices[valid] = cropped
     matrices[valid, 2, 3] += depth
 
-    grid = Grid.from_planes(sweep.geometry, matrices[valid], spacing)
-    method = 'linear'
-    print(f'Fusing {valid.sum()} B-mode frames on local grid {grid.size}', flush=True)
-    volume, weight, _ = reconstruct(sweep, valid, matrices, grid, method)
-    coverage = weight > 0
     out.mkdir(parents=True, exist_ok=False)
-    grid.write(out / 'volume_A.mha', volume)
-    grid.write(out / 'coverage_A.mha', coverage.astype(np.uint8))
+    _, _, coverage, meta = reconstruct_plus(plus, out, sweep, valid, matrices, spacing)
+    meta['grid']['reference_frame'] = 'local (uncalibrated)'
     position = np.full(len(valid), np.nan)
     position[valid] = depth
     np.savez(out / 'frame_transforms.npz', frame_id=sweep.ids, frame_time_s=sweep.times, valid_pose=valid,
@@ -85,14 +80,18 @@ def reconstruct_preview(out, sweep, local_from_pixel, local_digest, spacing):
                     max_lateral_deviation_mm=float(np.linalg.norm(perpendicular, axis=1).max()),
                     max_relative_rotation_deg=float(np.rad2deg(Rotation.from_matrix(relative_rotation).magnitude().max())),
                     used_frames=sweep.ids[valid].tolist(), excluded_frames=sweep.ids[~valid].tolist(),
-                    grid=grid.info(), branches=['A'], fusion=method, fill_holes=False,
-                    coverage='1 = observed, 0 = unknown', observed_voxels=int(coverage.sum()),
+                    grid=meta['grid'], plus=meta, fusion='linear', fill_holes=False,
+                    coverage='1 = local interpolation support, 0 = unknown', observed_voxels=int(coverage.sum()),
                     reference_status='no independent reference')
     write_json(out / 'manifest.json', manifest)
+    return [dict(source_sha256=sweep.metadata['source_sha256'] or local_digest,
+                 sweep_id=sweep.sweep_id, frame_id=int(sweep.ids[i]), image_shape_vu=sweep.geometry.shape,
+                 first_valid_row=sweep.geometry.first_row, T_local_from_cropped_pixel=matrices[i])
+            for i in np.flatnonzero(valid)]
 
 
-def preview(sweep, predictions, out, transfer, local_digest, spacing):
+def preview(sweep, predictions, out, transfer, local_digest, spacing, plus):
     geometry = image_plane(sweep.geometry)
     prepare_frame_review(transfer, sweep, predictions, sweep.metadata['source_sha256'] or local_digest, geometry)
-    reconstruct_preview(out, sweep, geometry, local_digest, spacing)
-    fuse_predictions(out, predictions, out / 'candidates', local_preview=True)
+    records = reconstruct_preview(out, sweep, geometry, local_digest, spacing, plus)
+    fuse_on_grid(out, [predictions], records, out / 'candidates', coordinate_frame='local')
