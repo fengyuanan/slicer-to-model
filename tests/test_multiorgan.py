@@ -1,5 +1,7 @@
 import csv
 import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
 
 import h5py
 import numpy as np
@@ -21,11 +23,21 @@ class MultiOrganDeliveryTests(FileTestCase):
         image.SetSpacing((.5, 2., 3.))
         image.SetOrigin((10., 20., 30.))
         image.SetDirection((0., -1., 0., 1., 0., 0., 0., 0., 1.))
-        for filename in ('volume_A.mha', 'coverage_A.mha'):
-            sitk.WriteImage(image, str(run / filename))
-        np.savez(run / 'frame_transforms.npz', frame_id=[0])
-        write_json(run / 'manifest.json', dict(status='reconstructed', branches=['A'], kind='test',
-                   used_frames=[0], grid={}, sweep_id=0, coordinate_frame='W'))
+        files = {}
+        for key in ('grayscale', 'interpolation_support', 'weight', 'direct_sampling'):
+            files[key] = run / f'{key}.mha'
+            sitk.WriteImage(image, str(files[key]))
+        for key in ('frame_transforms', 'config', 'log'):
+            files[key] = run / key
+            files[key].touch()
+        plus = dict(grid={}, version='test', settings=dict(Interpolation='LINEAR', CompoundingMode='MEAN',
+                    FillHoles='OFF'), fused_frames=1, observation={})
+        manifest = dict(run_id='scan', coordinate_frame='W', sweep_id=0, plus=plus)
+        provenance = dict(source=dict(kind='test', synthetic_source='test'), calibration=dict(source='fixture'),
+                          split=dict(source_frames=1, used_frames=[0], holdout_frames=[]))
+        loaded = SimpleNamespace(manifest=manifest, provenance=provenance, files=files,
+                                 baseline=SimpleNamespace(grayscale=image))
+        self.enterContext(patch('ultrasound.delivery.load_plus_run', return_value=loaded))
         folders = []
         for index, name in enumerate(('thyroid', 'nodule')):
             folder = root / name
@@ -36,9 +48,10 @@ class MultiOrganDeliveryTests(FileTestCase):
             observed = np.ones_like(mask)
             observed[index * 2] = 0
             write_image(folder / 'coverage.mha', observed, image)
-            write_json(folder / 'structures.json', dict(branch='A', coordinate_frame='W',
+            write_json(folder / 'structures.json', dict(branch='B', units='mm', coordinate_frame='W',
                        mesh_coordinates='numeric W', coverage='coverage.mha', structures={
-                           name: dict(id=index + 1, mask='mask.mha', status='exported', touches_unknown=False)}))
+                           name: dict(id=index + 1, mask='mask.mha', coverage='coverage.mha',
+                                      status='exported', touches_unknown=False)}))
             folders.append(folder)
         delivery = export_package(run, folders, root / 'delivery')
         package = read_json(delivery)

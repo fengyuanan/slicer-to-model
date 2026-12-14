@@ -65,26 +65,25 @@ def render_overview(manager, output, names, title):
     slicer.app.processEvents()
 
 
-def save_scene(run_path, structure_path, branch, output_path):
+def save_scene(run_path, structure_path, output_path):
     run, structures, out = map(Path, (run_path, structure_path, output_path))
     out.mkdir(parents=True, exist_ok=False)
-    manifest = json.loads((run / 'manifest.json').read_text(encoding='utf-8'))
-    preview = manifest['status'] == 'uncalibrated_local_preview'
+    packaged = (run / 'delivery.json').is_file()
+    metadata = 'delivery.json' if packaged else 'manifest.json'
+    manifest = json.loads((run / metadata).read_text(encoding='utf-8'))
+    preview = manifest.get('status') == 'uncalibrated_local_preview'
     labels = json.loads((structures / 'structures.json').read_text(encoding='utf-8'))
-    if labels['branch'] != branch:
-        raise ValueError('所选灰度体与组织结果的分支不同')
+    if labels['branch'] != 'B' or labels['coordinate_frame'] != manifest.get('coordinate_frame', 'W'):
+        raise ValueError('灰度体与组织的空间来源不一致')
     manager = slicer.app.layoutManager()
     manager.setLayout(slicer.vtkMRMLLayoutNode.SlicerLayoutFourUpView)
-    gray = slicer.util.loadVolume(str(run / f'volume_{branch}.mha'))
-    if preview:
-        gray.SetName('TUM B-mode | uncalibrated local preview')
-    coverage_name = f'coverage_{branch}.mha'
-    coverage = slicer.util.loadVolume(str(run / coverage_name), {'show': False})
-    coverage.SetName('Observed grayscale voxels')
-    label_coverage = structures / labels['coverage']
-    if label_coverage.name != coverage_name:
-        node = slicer.util.loadVolume(str(label_coverage), {'show': False})
-        node.SetName('Observed label voxels')
+    files = manifest['plus']['files']
+    gray = slicer.util.loadVolume(str(run / files['grayscale']))
+    gray.SetName('TUM B-mode | uncalibrated local preview' if preview else 'PLUS grayscale')
+    for key, title in (('interpolation_support', 'PLUS interpolation support'),
+                       ('direct_sampling', 'Direct sampling estimate')):
+        node = slicer.util.loadVolume(str(run / files[key]), {'show': False})
+        node.SetName(title)
     seg = slicer.mrmlScene.AddNewNodeByClass('vtkMRMLSegmentationNode', 'Unverified candidates' if preview else 'Tissue masks')
     seg.CreateDefaultDisplayNodes()
     seg.SetReferenceImageGeometryParameterFromVolumeNode(gray)
@@ -99,6 +98,8 @@ def save_scene(run_path, structure_path, branch, output_path):
     for name, record in labels['structures'].items():
         if 'mask' not in record:
             continue
+        node = slicer.util.loadVolume(str(structures / record['coverage']), {'show': False})
+        node.SetName(name + ' label coverage')
         mask = slicer.util.loadVolume(str(structures / record['mask']), {'show': False})
         label_name = name.capitalize() + ' candidate (unverified)' if preview else name
         sid = seg.GetSegmentation().AddEmptySegment(name, label_name, COLORS[name])
@@ -140,13 +141,55 @@ def save_scene(run_path, structure_path, branch, output_path):
                     f"{manifest['kind']} | {len(measurements)} structures")
     if not slicer.util.saveScene(str(out / 'scene.mrb')):
         raise OSError('3D Slicer 未能写出场景')
-    report = dict(slicer_version=slicer.app.applicationVersion, input_kind=manifest['kind'], branch=branch,
+    report = dict(slicer_version=slicer.app.applicationVersion, input_kind=manifest['kind'], engine='PLUS',
                   ijk_to_ras=affine.tolist(), spacing_mm=list(gray.GetSpacing()), structures=measurements,
                   stored_coordinates='numeric W as LPS mm; Slicer display RAS = (-Wx,-Wy,Wz)')
     if preview:
         report['stored_coordinates'] = 'local (X,Y,Z) as LPS mm; Slicer display RAS = (-X,-Y,Z)'
         report['status'] = manifest['status']
     (out / 'slicer_geometry.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+
+
+def verify_scene(package):
+    """在独立 Slicer 进程中重开 MRB，与交付的灰度体、二值掩膜和坐标逐项核对。"""
+    if not slicer.util.loadScene(str(package / 'scene/scene.mrb')):
+        raise OSError('无法重开场景')
+    manifest = json.loads((package / 'delivery.json').read_text(encoding='utf-8'))
+    records = json.loads((package / manifest['structures']).read_text(encoding='utf-8'))
+    seg = slicer.util.getNode('Tissue masks')
+    gray = slicer.util.getNode('PLUS grayscale')
+    matrix = vtk.vtkMatrix4x4()
+    gray.GetIJKToRASMatrix(matrix)
+    actual = slicer.util.arrayFromVTKMatrix(matrix)
+    grid = manifest['grid']
+    physical = np.eye(4)
+    physical[:3, :3] = np.array(grid['direction']) * grid['spacing_xyz_mm']
+    physical[:3, 3] = grid['origin_xyz_mm']
+    expected = np.diag([-1., -1., 1., 1.]) @ physical
+    np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-5)
+    reference = slicer.util.loadVolume(str(package / manifest['grayscale']), {'show': False})
+    np.testing.assert_array_equal(slicer.util.arrayFromVolume(gray), slicer.util.arrayFromVolume(reference))
+    results = {}
+    display = seg.GetDisplayNode()
+    for name, record in records['structures'].items():
+        sid = seg.GetSegmentation().GetSegmentIdBySegmentName(name)
+        if not sid:
+            raise ValueError(f'重开后缺少 {name} 图层')
+        stored = slicer.util.arrayFromSegmentBinaryLabelmap(seg, sid, gray) != 0
+        mask = slicer.util.loadVolume(str(package / record['mask']), {'show': False})
+        mask.GetIJKToRASMatrix(matrix)
+        np.testing.assert_allclose(slicer.util.arrayFromVTKMatrix(matrix), expected, rtol=0, atol=1e-5)
+        np.testing.assert_array_equal(stored, slicer.util.arrayFromVolume(mask) != 0)
+        display.SetSegmentVisibility(sid, False)
+        if display.GetSegmentVisibility(sid):
+            raise ValueError(f'{name} 图层无法隐藏')
+        display.SetSegmentVisibility(sid, True)
+        if not display.GetSegmentVisibility(sid):
+            raise ValueError(f'{name} 图层无法显示')
+        results[name] = dict(voxels=int(stored.sum()), mask_equal=True, independent_visibility=True)
+    report = dict(passed=True, slicer_version=slicer.app.applicationVersion, structures=results,
+                  grayscale_equal=True, ijk_to_ras=actual.tolist(), coordinate_tolerance_mm=1e-5)
+    (package / 'scene-reopen.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
 
 
 def save_frame_review(transfer, out):
@@ -210,9 +253,11 @@ def run(action, *args):
         window.show()
         if action == 'scene':
             save_scene(*args)
+        elif action == 'verify':
+            verify_scene(Path(args[0]))
         elif action == 'preview':
             out, transfer = map(Path, args)
-            save_scene(out, out / 'candidates' / 'structures', 'A', out / 'slicer_3d')
+            save_scene(out, out / 'candidates' / 'structures', out / 'slicer_3d')
             slicer.mrmlScene.Clear(0)
             save_frame_review(transfer, out / 'slicer_frames')
         else:

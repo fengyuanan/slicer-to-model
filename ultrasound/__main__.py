@@ -11,9 +11,11 @@ from core.io import digest, read_json, write_json
 from ct import __main__ as ct_cli, import_dataset as ct_import
 from .openhrf import read_sweep
 from .phantom import synthetic_sweep
-from .pipeline import run
-from .reconstruction import KernelConfig
+from .pipeline import fuse_run, run
 from .segmentation import LABELS, export_masks
+
+
+DEFAULT_PLUS = Path('data/ultrasound/plus-2.9.0/bin/VolumeReconstructor.exe')
 
 
 def output_path(tag):
@@ -61,27 +63,13 @@ def main():
             sub.add_argument('--fuse-labels', action='store_true', help='同时运行解析体模的逐帧腺体与结节融合')
         if name != 'inspect':
             sub.add_argument('--spacing', type=float, default=1.)
-            sub.add_argument('--method', choices=['nearest', 'linear', 'kernel', 'adaptive'], default='nearest')
-            sub.add_argument('--kernel-config', type=Path, help='KernelConfig 参数 JSON，长度单位 mm')
-            sub.add_argument('--order', choices=['forward', 'reverse', 'shuffle'], default='forward')
-            sub.add_argument('--seed', type=int, default=42)
-            sub.add_argument('--plus', type=Path, help='PLUS VolumeReconstructor 可执行文件，启用 B 对照')
-            sub.add_argument('--holdout', type=int, default=0, help='从中间留出连续 N 帧，测量再投影误差')
-    bench = commands.add_parser('benchmark', help='统一网格上的插值、消融和输入顺序实验')
-    bench.add_argument('--out', type=Path)
-    bench.add_argument('--count', type=int, default=31)
-    bench.add_argument('--scenarios', nargs='+', choices=['uniform', 'nonuniform', 'rotating', 'repeated', 'noisy'],
-                       default=['uniform', 'nonuniform', 'rotating', 'repeated', 'noisy'])
-    bench.add_argument('--orders', nargs='+', choices=['forward', 'reverse', 'shuffle'], default=['forward'])
-    bench.add_argument('--ablations', action='store_true')
-    bench.add_argument('--spacing-factors', nargs='+', type=float, default=[1.1])
-    bench.add_argument('--spacing', type=float, default=1.)
-    bench.add_argument('--seed', type=int, default=42)
-    bench.add_argument('--plus', type=Path)
-    for sub in (commands.choices['demo'], bench):
-        sub.add_argument('--ct', type=Path, help='从 CT 体数据采样斜切片，以同一 CT 为参考')
-        sub.add_argument('--ct-mask', type=ct_mask_arg, metavar='NAME=FILE',
-                         help='按同网格二值标注定位并融合组织，例如 thyroid=thyroid_gland.nii.gz')
+            sub.add_argument('--plus', type=Path, default=DEFAULT_PLUS, help='PLUS VolumeReconstructor 可执行文件')
+            sub.add_argument('--holdout', type=int, default=0, help='从中间留出 N 个有效帧，用于重投影')
+    demo = commands.choices['demo']
+    demo.add_argument('--seed', type=int, default=42)
+    demo.add_argument('--ct', type=Path, help='从 CT 体数据采样斜切片，以同一 CT 为参考')
+    demo.add_argument('--ct-mask', type=ct_mask_arg, metavar='NAME=FILE',
+                      help='按同网格二值标注定位并融合组织，例如 thyroid=thyroid_gland.nii.gz')
     evaluation = commands.add_parser('evaluate', help='用独立逐帧二值标注评价二维预测')
     evaluation.add_argument('predictions', type=Path)
     evaluation.add_argument('--reference', type=Path, required=True, help='包含来源与逐帧 mask 路径的 JSON')
@@ -99,7 +87,6 @@ def main():
     handoff = commands.add_parser('export', help='导出含相对路径的三维体、组织和坐标数据包')
     handoff.add_argument('run', type=Path)
     handoff.add_argument('--structures', type=Path, required=True, action='append', help='可重复指定逐类结构目录')
-    handoff.add_argument('--branch', choices=['A', 'B'], default='A')
     handoff.add_argument('--out', type=Path)
     handoff.add_argument('--slicer', type=Path, help='同时生成包内的多结构场景')
     predict = commands.add_parser('predict', help='对 TUM 原始 B-mode 预测逐帧结节概率')
@@ -112,8 +99,7 @@ def main():
     predict.add_argument('--out', type=Path)
     fuse = commands.add_parser('fuse', help='在已标定重建的网格上融合逐帧概率并导出组织模型')
     fuse.add_argument('run', type=Path)
-    fuse.add_argument('predictions', type=Path, help='predict 导出的 predictions.h5')
-    fuse.add_argument('--branch', choices=['A', 'B'], default='A')
+    fuse.add_argument('predictions', nargs='+', type=Path, help='逐类逐来源的 HDF5 概率或标签文件')
     fuse.add_argument('--out', type=Path)
     preview = commands.add_parser('preview', help='生成 TUM 平行切片局部三维预览和逐帧查看场景')
     preview.add_argument('input', type=Path)
@@ -123,23 +109,21 @@ def main():
     preview.add_argument('--count', type=int)
     preview.add_argument('--max-pose-gap-s', type=float)
     preview.add_argument('--spacing', type=float, default=0.5, help='局部三维网格间距，单位 mm')
+    preview.add_argument('--plus', type=Path, default=DEFAULT_PLUS)
     preview.add_argument('--slicer', type=Path, required=True, help='3D Slicer 可执行文件')
     preview.add_argument('--out', type=Path)
     scene = commands.add_parser('scene', help='用 3D Slicer 打包可直接打开的灰度、分割与 STL 叠加场景')
     scene.add_argument('run', type=Path)
-    scene.add_argument('--branch', choices=['A', 'B'], default='A')
     scene.add_argument('--structures', type=Path, help='segment 或 fuse 的组织输出目录')
     scene.add_argument('--slicer', type=Path, required=True, help='3D Slicer 可执行文件')
     scene.add_argument('--out', type=Path)
     seg = commands.add_parser('segment', help='从同网格的 Slicer/模型二值 mask 导出组织 STL')
     seg.add_argument('run', type=Path, help='含覆盖掩膜的重建运行目录')
-    seg.add_argument('--branch', choices=['A','B'], default='A')
     seg.add_argument('--mask', action='append', required=True, metavar='NAME=FILE', help=', '.join(LABELS))
     seg.add_argument('--source', required=True, help='标注人员/方法或模型及版本')
     seg.add_argument('--slicer', type=Path, help='同时生成多掩膜 Slicer 场景和三维总览图')
     seg.add_argument('--out', type=Path)
     for sub in (commands.choices['demo'], seg, fuse):
-        sub.add_argument('--smooth-iterations', type=int, default=0, help='Taubin 平滑迭代次数')
         sub.add_argument('--reduction', type=float, default=0., help='拓扑保持简化的目标删面比例 [0,1)')
     args = parser.parse_args()
     if args.action == 'ct':
@@ -177,28 +161,22 @@ def main():
     if args.action == 'export':
         from .delivery import export_package
         out = (args.out or output_path('delivery')).resolve()
-        delivery = export_package(args.run, args.structures, out, args.branch)
+        delivery = export_package(args.run, args.structures, out)
         if args.slicer:
-            run_slicer(args.slicer, 'scene', args.run.resolve(), out, args.branch, out / 'scene')
+            run_slicer(args.slicer, 'scene', out, out, out / 'scene')
+            run_slicer(args.slicer, 'verify', out)
             metadata = read_json(delivery)
             metadata['scene'] = 'scene/scene.mrb'
+            metadata['scene_verification'] = 'scene-reopen.json'
             write_json(delivery, metadata)
         print(delivery)
         return
-    if args.action in ('demo', 'benchmark') and args.ct_mask and not args.ct:
+    if args.action == 'demo' and args.ct_mask and not args.ct:
         parser.error('--ct-mask 需要同时提供 --ct')
     if args.action == 'demo' and args.fuse_labels and args.ct and not args.ct_mask:
         parser.error('CT 标签融合需要 --ct-mask NAME=FILE')
-    if args.action == 'benchmark':
-        from .benchmark import benchmark
-        report = benchmark(args.out or output_path('benchmark'), count=args.count, scenarios=args.scenarios,
-                           orders=args.orders, ablations=args.ablations, spacing_factors=args.spacing_factors,
-                           spacing=args.spacing, seed=args.seed, plus=args.plus, ct=args.ct, ct_mask=args.ct_mask)
-        if report['failed']:
-            parser.exit(1, '部分实验失败，原始日志和配置已保留。\n')
-        return
-    if getattr(args, 'smooth_iterations', 0) < 0 or not 0 <= getattr(args, 'reduction', 0.) < 1:
-        parser.error('平滑迭代次数须非负，删面比例须在 [0,1)')
+    if not 0 <= getattr(args, 'reduction', 0.) < 1:
+        parser.error('删面比例须在 [0,1)')
     if args.action == 'predict':
         import torch
         from .nodule import predict_sweep
@@ -208,9 +186,7 @@ def main():
             predict_sweep(sweep, args.weights, args.out or output_path('predict'), digest(args.input), device)
         return
     if args.action == 'fuse':
-        from .probability import fuse_predictions
-        fuse_predictions(args.run, args.predictions, args.out or output_path('fuse'), args.branch,
-                         args.smooth_iterations, args.reduction)
+        print(fuse_run(args.run, args.predictions, args.out or output_path('fuse'), args.reduction))
         return
     if args.action == 'preview':
         from .preview import preview
@@ -221,43 +197,41 @@ def main():
             transfer = Path(temp) / 'frames.npz'
             with h5py.File(args.input, 'r') as file:
                 sweep = read_sweep(file, args.sweep, args.start, args.count, args.max_pose_gap_s)
-                preview(sweep, args.predictions, out, transfer, local_digest, args.spacing)
+                preview(sweep, args.predictions, out, transfer, local_digest, args.spacing, args.plus.resolve())
             run_slicer(args.slicer, 'preview', out, transfer)
         print(out / 'slicer_3d' / 'scene.mrb')
         print(out / 'slicer_frames' / 'frame_review.mrb')
         return
     if args.action == 'scene':
         out = (args.out or output_path('scene')).resolve()
-        structures = (args.structures or args.run / ('structures_' + args.branch)).resolve()
-        run_slicer(args.slicer, 'scene', args.run.resolve(), structures, args.branch, out)
+        if args.structures:
+            structures = args.structures.resolve()
+        else:
+            manifest = read_json(args.run / 'manifest.json')
+            structures = (args.run / manifest.get('structures', 'structures/structures.json')).resolve().parent
+        run_slicer(args.slicer, 'scene', args.run.resolve(), structures, out)
         print(out / 'scene.mrb')
         return
     if args.action == 'segment':
-        out = args.out or args.run/output_path('structures_'+args.branch).name
+        out = args.out or args.run / output_path('structures').name
         masks = dict(m.split('=', 1) for m in args.mask)
-        manifest_path = args.run / 'manifest.json'
-        manifest = read_json(manifest_path) if manifest_path.is_file() else {}
-        # 未标定预览沿用局部坐标。
-        coordinate_frame = manifest.get('coordinate_frame',
-            'local' if manifest.get('status') == 'uncalibrated_local_preview' else 'W')
-        export_masks(args.run, masks, args.source, out, args.branch, args.smooth_iterations, args.reduction,
-                     coordinate_frame=coordinate_frame)
+        manifest = read_json(args.run / 'manifest.json')
+        if manifest['status'] not in ('passed', 'uncalibrated_local_preview'):
+            parser.error('需要已完成的 PLUS 体或明确标记的局部预览')
+        export_masks(args.run, masks, args.source, out, branch='B', reduction=args.reduction,
+                     coordinate_frame=manifest.get('coordinate_frame', 'W'))
         print(out)
         if args.slicer:
             scene_out = out.resolve() / 'scene'
-            run_slicer(args.slicer, 'scene', args.run.resolve(), out.resolve(), args.branch, scene_out)
+            run_slicer(args.slicer, 'scene', args.run.resolve(), out.resolve(), scene_out)
             print(scene_out / 'scene.mrb')
             print(scene_out / 'overview.png')
         return
     out = args.out or output_path(args.action)
     options = {}
     if args.action != 'inspect':
-        exe = None
-        if args.plus:
-            exe = shutil.which(str(args.plus)) or str(args.plus.resolve())
-        config = read_json(args.kernel_config) if args.kernel_config else {}
-        options = dict(spacing=args.spacing, method=args.method, plus=exe, holdout_count=args.holdout,
-                       kernel=KernelConfig(**config), order=args.order, seed=args.seed)
+        exe = Path(shutil.which(str(args.plus)) or args.plus).resolve()
+        options = dict(spacing=args.spacing, plus=exe, holdout_count=args.holdout)
     if args.action == 'demo':
         import numpy as np
         try:
@@ -267,14 +241,14 @@ def main():
             parser.error(str(exc))
         calibration = dict(source='synthetic construction: E, P and I axes coincide',
                            T_E_from_P=np.eye(4).tolist(), T_P_from_I=np.eye(4).tolist())
-        run(out, sweep, calibration, **options, reference=truth, smooth_iterations=args.smooth_iterations,
+        run(out, sweep, calibration, **options, reference=truth,
             reduction=args.reduction, fuse_labels=args.fuse_labels)
     else:
         calibration = read_json(args.calibration) if args.calibration else None
         with h5py.File(args.input, 'r') as file:
             sweep = read_sweep(file, args.sweep, args.start, args.count, args.max_pose_gap_s)
             run(out, sweep, calibration, **options, inspect=args.action=='inspect', digest=digest(args.input))
-        if args.action == 'reconstruct' and calibration is None:
+        if args.action == 'reconstruct' and not calibration:
             parser.exit(2, '已导出同步结果。真实体重建需要 --calibration 提供末端至图像的固定变换。\n')
 
 

@@ -1,22 +1,21 @@
-import csv
 import subprocess
 import sys
 from collections import Counter
-from dataclasses import asdict
 from importlib.metadata import version
 from pathlib import Path
-from time import perf_counter
 
 import numpy as np
-import h5py
+import SimpleITK as sitk
 from PIL import Image
 
-from core.io import digest, write_json
+from core.io import digest, read_json, write_json
+from core.metrics import mask_metrics
 from .geometry import calibrated_poses, pose_quaternions
 from .phantom import structures
-from .plus import run_plus
-from .probability import fuse_predictions, write_phantom_predictions
-from .reconstruction import Grid, KernelConfig, compound, difference, frames, holdout_error
+from .optimization import load_plus_run, optimize
+from .plus import reconstruct_plus
+from .probability import fuse_on_grid, write_phantom_predictions
+from .reconstruction import difference, holdout_error
 from .segmentation import export_masks
 
 
@@ -57,7 +56,7 @@ def plot_poses(path, sweep, pixel_matrices=None):
     fig.savefig(path, dpi=120)
 
 
-def describe(out, sweep, calibration, digest=None):
+def describe(out, sweep, calibration, selected, holdout, digest=None):
     out.mkdir(parents=True, exist_ok=False)
     valid = sweep.reasons == 'ok'
     sample_indices = set(np.linspace(0, len(valid)-1, min(len(valid), 5), dtype=int))
@@ -68,7 +67,10 @@ def describe(out, sweep, calibration, digest=None):
     intervals = np.diff(sweep.times)
     status = dict(Counter(sweep.reasons.tolist()))
     finite_times = sweep.times[np.isfinite(sweep.times)]
-    manifest = dict(**sweep.metadata, local_sha256=digest, sweep_id=sweep.sweep_id, selected_frames=len(valid),
+    manifest = dict(run_id=out.name, kind=sweep.metadata['kind'], source=sweep.metadata,
+                    local_sha256=digest, sweep_id=sweep.sweep_id, source_frames=len(valid),
+                    valid_pose_frames=int(valid.sum()), frame_transforms='frame_transforms.npz',
+                    coordinate_frame=calibration.get('world_frame', 'W') if calibration else None,
                     first_source_frame=int(sweep.ids[0]), last_source_frame=int(sweep.ids[-1]),
                     selected_time_range_s=finite_times[[0, -1]].tolist() if len(finite_times) else None,
                     frame_interval_median_s=float(np.nanmedian(intervals)) if np.isfinite(intervals).any() else None,
@@ -83,7 +85,8 @@ def describe(out, sweep, calibration, digest=None):
                     calibration=calibration, status='synchronized' if calibration else 'awaiting_extrinsic_calibration',
                     software=versions(), command=[sys.executable, '-m', 'ultrasound', *sys.argv[1:]])
     arrays = dict(frame_id=sweep.ids, sweep_id=np.full(len(valid), sweep.sweep_id), frame_time_s=sweep.times,
-                  valid_pose=valid, status=sweep.reasons, T_W_from_E=sweep.end_poses,
+                  valid_pose=valid, selected=selected, holdout=holdout, status=sweep.reasons,
+                  T_W_from_E=sweep.end_poses,
                   translation_mm=sweep.end_poses[:, :3, 3], rotation_xyzw=pose_quaternions(sweep.end_poses, valid),
                   T_I_from_original_pixel=g.image_from_pixel)
     pixel_matrices = None
@@ -97,182 +100,107 @@ def describe(out, sweep, calibration, digest=None):
     return manifest, pixel_matrices
 
 
-def plot_views(path, results, grid):
-    from matplotlib.figure import Figure
-    fig = Figure(figsize=(10, 3.3*len(results)), layout='constrained')
-    axes = fig.subplots(len(results), 3, squeeze=False)
-    volume, coverage = results['A']
-    lo, hi = np.percentile(volume[coverage], [1, 99])
-    cmap = __import__('matplotlib').colormaps['gray'].with_extremes(bad='#34344b')
-    for row, (name, (data, seen)) in enumerate(results.items()):
-        masked = np.ma.array(data, mask=~seen)
-        origin = grid.origin
-        for axis, (label, dims) in enumerate([('XY', (0, 1)), ('XZ', (0, 2)), ('YZ', (1, 2))]):
-            mid = data.shape[axis]//2
-            extent = [edge for d in dims for edge in (origin[d]-grid.spacing/2, origin[d]+(grid.size[d]-0.5)*grid.spacing)]
-            ax = axes[row, axis]
-            ax.imshow(masked.take(mid, axis=axis), origin='lower', extent=extent, cmap=cmap,
-                      vmin=lo, vmax=max(hi, lo+1), interpolation='nearest')
-            ax.set(title=f'{name}   {label}', xlabel=f'{label[0]} (mm)', ylabel=f'{label[1]} (mm)')
-    fig.savefig(path, dpi=120)
+def fuse_run(run, predictions, out, reduction=0.):
+    """只允许实际融合帧贡献标签；同一仿体的留出帧不进入概率累积。"""
+    plus_run = load_plus_run(run / 'manifest.json')
+    manifest = plus_run.manifest
+    source = manifest['source']
+    with np.load(plus_run.files['frame_transforms']) as archive:
+        matrices = archive['T_W_from_cropped_pixel']
+        records = [dict(source_sha256=None if source.get('synthetic_source') else
+                        (source.get('source_sha256') or manifest.get('local_sha256')),
+                        synthetic_source=source.get('synthetic_source'), sweep_id=manifest['sweep_id'],
+                        frame_id=int(archive['frame_id'][i]), image_shape_vu=manifest['image_shape_vu'],
+                        first_valid_row=manifest['first_valid_row'], T_W_from_cropped_pixel=matrices[i])
+                   for i in np.flatnonzero(archive['selected'])]
+    return fuse_on_grid(run, predictions, records, out, reduction=reduction,
+                        coordinate_frame=manifest['coordinate_frame'])
 
 
-def run(out, sweep, calibration, *, inspect=False, digest=None, spacing=1., method='nearest', plus=None,
-        reference=None, holdout_count=0, smooth_iterations=0, reduction=0., kernel=None,
-        order='forward', seed=42, fuse_labels=False):
+def ct_metrics(out, target, spacing):
+    # 同一个 CT 标注的几何还原，分别报告整张网格及有标签支撑的范围。
+    labels = read_json(out / 'fused/structures/structures.json')
+    record = labels['structures'][target['label']]
+
+    def mask(path):
+        return sitk.GetArrayFromImage(sitk.ReadImage(str(path))) != 0
+
+    truth = mask(out / target['reference'])
+    foreground = mask(out / 'fused/structures' / record['mask'])
+    observed = mask(out / 'fused/structures' / record['coverage'])
+    supported = truth & observed
+    count, seen = int(truth.sum()), int(supported.sum())
+    full = mask_metrics(foreground, truth, spacing)
+    return dict(source='same CT mask resampled on the reconstruction grid', sha256=target['sha256'],
+                reference_voxels=count, observed_reference_voxels=seen,
+                reference_coverage=seen / count if count else None,
+                full_grid=full, observed=full if count == seen else mask_metrics(foreground, supported, spacing))
+
+
+def run(out, sweep, calibration, *, inspect=False, digest=None, spacing=1., plus=None,
+        reference=None, holdout_count=0, reduction=0., fuse_labels=False):
     valid = sweep.reasons == 'ok'
     indices = np.flatnonzero(valid)
-    if not inspect and calibration and (holdout_count < 0 or holdout_count >= len(indices)):
+    reconstruct = not inspect and bool(calibration)
+    if reconstruct and not 0 <= holdout_count < len(indices):
         raise ValueError(f'有效帧 {len(indices)}，需至少保留一帧用于融合')
-    manifest, matrices = describe(out, sweep, calibration, digest)
-    if inspect or matrices is None:
+    holdout = np.zeros_like(valid)
+    start = (len(indices) - holdout_count) // 2
+    holdout[indices[start:start + holdout_count]] = True
+    selected = valid & ~holdout if reconstruct else np.zeros_like(valid)
+    manifest, matrices = describe(out, sweep, calibration, selected, holdout, digest)
+    if not reconstruct:
         print(f"{out} | {manifest['status']} | {valid.sum()}/{len(valid)} valid poses")
         return
-    holdout = np.zeros(len(valid), bool)
-    if holdout_count:
-        # 取中间连续原始帧，边缘仍有已知采样可用于重投影。
-        first = indices[(len(indices)-holdout_count)//2]
-        holdout[first:first+holdout_count] = valid[first:first+holdout_count]
-    selected = valid & ~holdout
-    grid = Grid.from_planes(sweep.geometry, matrices[selected], spacing)
-    results, elapsed = {}, {}
-    plus_error = None
-    if plus:
-        try:
-            t = perf_counter()
-            plus_method = method if method in ('nearest', 'linear') else 'linear'
-            grid, volume_b, coverage_b, manifest['plus'] = run_plus(plus, out, sweep, selected, matrices, grid, plus_method)
-            manifest['plus']['interpolation'] = plus_method
-            elapsed['B'] = perf_counter()-t
-            results['B'] = (volume_b, coverage_b)
-            grid.write(out/'coverage_B.mha', coverage_b.astype(np.uint8))
-        except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as err:
-            plus_error = str(err)
-            manifest['plus_error'] = plus_error
-    t = perf_counter()
-    images = frames(sweep, selected)
-    if order != 'forward':
-        images = list(images)
-        if order == 'reverse':
-            images.reverse()
-        elif order == 'shuffle':
-            np.random.default_rng(seed).shuffle(images)
+    manifest.update(used_frames=sweep.ids[selected].tolist(), holdout_frames=sweep.ids[holdout].tolist(),
+                    requested_settings=dict(interpolation='LINEAR', compounding='MEAN', fill_holes=False))
+    path = out / 'manifest.json'
+    try:
+        grid, volume, coverage, meta = reconstruct_plus(plus, out, sweep, selected, matrices, spacing)
+        manifest.update(status='passed', plus=meta, grid=meta['grid'])
+        write_json(path, manifest)
+        baseline = load_plus_run(path).baseline
+        result = optimize(baseline, enabled=False)
+        sitk.WriteImage(result.prediction_mask, str(out / 'prediction_mask.mha'), True)
+        manifest['optimization'] = dict(enabled=result.enabled, skip_reason=result.skip_reason,
+                                        prediction_mask='prediction_mask.mha', weights_loaded=False,
+                                        prediction_voxels=0, valid_region=None)
+    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as err:
+        manifest.update(status='failed', error=str(err))
+        write_json(path, manifest)
+        raise
+    if holdout.any():
+        manifest['holdout_full_support'] = holdout_error(sweep, holdout, matrices, grid, volume, coverage)
+    write_json(path, manifest)
+    print(f"{out} | PLUS {meta['version']} | {meta['fused_frames']} frames | grid XYZ {grid.size}")
+    if reference is None:
+        return
+
+    x, y, z = [grid.origin[d] + np.arange(size)*grid.spacing for d, size in enumerate(grid.size)]
+    xyz = (x[None, None, :], y[None, :, None], z[:, None, None])
+    truth = reference(*xyz)
+    grid.write(out / 'reference.mha', truth)
+    manifest['reference_on_support'] = difference(volume, truth, coverage)
+    target = sweep.metadata.get('ct_target')
+    predictions = []
+    if target:
+        grid.write(out / target['reference'], reference.label_at(*xyz).astype(np.uint8))
+        predictions.append(out / target['frames'])
+        write_phantom_predictions(predictions[0], sweep, matrices, target['label'], sample=reference.label_at)
+        manifest['ct_target'] = target
+    elif sweep.metadata['kind'] == 'analytic phantom':
+        if fuse_labels:
+            for name in ('thyroid', 'nodule'):
+                predictions.append(out / f'analytic_{name}_frames.h5')
+                write_phantom_predictions(predictions[-1], sweep, matrices, name)
         else:
-            raise ValueError(f'未知输入顺序 {order}')
-    profile, observation = [], {}
-    kernel = kernel or KernelConfig()
-    if method in ('kernel', 'adaptive'):
-        with h5py.File(out / 'kernel_features.h5', 'x') as features:
-            volume, weight, total = compound(images, matrices, grid, method, kernel=kernel,
-                                            profile=profile, features=features, observation=observation)
-        manifest['kernel_features'] = 'kernel_features.h5'
-        manifest['kernel_config'] = asdict(kernel)
-    else:
-        volume, weight, total = compound(images, matrices, grid, method, profile=profile, observation=observation)
-    elapsed['A'] = perf_counter()-t
-    coverage = weight > 0
-    for name, array in [('volume_A', volume), ('weight_A', weight), ('sum_A', total), ('coverage_A', coverage.astype(np.uint8))]:
-        grid.write(out/f'{name}.mha', array)
-    grid.write(out / 'direct_samples_A.mha', observation['direct'].astype(np.uint8))
-    grid.write(out / 'support_frames_A.mha', observation['frame_count'])
-    for row in profile:
-        row['frame_id'] = int(sweep.ids[row['frame_index']])
-    with (out / 'per_frame.csv').open('w', newline='', encoding='utf-8') as file:
-        writer = csv.DictWriter(file, fieldnames=profile[0])
-        writer.writeheader()
-        writer.writerows(profile)
-    times = [row['update_seconds'] for row in profile]
-    manifest['performance_A'] = dict(update_median_seconds=float(np.median(times)),
-                                    update_p95_seconds=float(np.percentile(times, 95)),
-                                    scope='feature estimation, feature cache and voxel update; excludes frame IO and volume export',
-                                    process_peak_memory_bytes=peak_memory_bytes(),
-                                    peak_memory_scope='process lifetime including imports and input preparation')
-    results = {'A': (volume, coverage), **results}
-    if reference:
-        x, y, z = [grid.origin[d] + np.arange(size)*grid.spacing for d, size in enumerate(grid.size)]
-        xyz = (x[None, None, :], y[None, :, None], z[:, None, None])
-        truth = reference(*xyz)
-        grid.write(out/'reference.mha', truth)
-        if target := manifest.get('ct_target'):
-            grid.write(out / target['reference'], reference.label_at(*xyz).astype(np.uint8))
-            write_phantom_predictions(out / target['frames'], sweep, matrices, target['label'], sample=reference.label_at)
-            manifest['synthetic_frame_labels'] = target['frames']
-    rows = []
-    comparison = difference(volume, volume_b, coverage & coverage_b) if 'B' in results else None
-    for branch, (data, seen) in results.items():
-        row = dict(branch=branch, fused_frames=int(selected.sum()), invalid_frames=int((~valid).sum()),
-                   coverage_fraction=float(seen.mean()), filled_fraction=0., wall_seconds=elapsed[branch],
-                   reference_samples=None, reference_mae=None, reference_rmse=None,
-                   holdout_samples=None, holdout_mae=None, holdout_rmse=None,
-                   common_samples=None, ab_mae=None, ab_rmse=None)
-        if reference:
-            row.update({'reference_'+k: v for k,v in difference(data, truth, seen).items()})
-        if holdout.any():
-            row.update({'holdout_'+k:v for k,v in holdout_error(sweep, holdout, matrices, grid, data, seen).items()})
-        if comparison is not None:
-            row.update(common_samples=comparison['samples'], ab_mae=comparison['mae'], ab_rmse=comparison['rmse'])
-        rows.append(row)
-    with (out/'comparison.csv').open('w', newline='', encoding='utf-8') as file:
-        writer = csv.DictWriter(file, fieldnames=rows[0])
-        writer.writeheader()
-        writer.writerows({k: 'NA' if v is None else v for k,v in row.items()} for row in rows)
-    plot_views(out/'views.png', results, grid)
-    if sweep.metadata['kind'] == 'analytic phantom':
-        prediction_file = out / 'analytic_nodule_frames.h5'
-        write_phantom_predictions(prediction_file, sweep, matrices)
-        manifest['synthetic_frame_labels'] = prediction_file.name
-        masks = structures(*xyz)
-        for branch in results:
-            export_masks(out, masks, 'analytic phantom ground truth', out/f'structures_{branch}', branch,
-                         smooth_iterations, reduction, coordinate_frame=calibration.get('world_frame', 'W'))
-    manifest.update(status='A_complete_B_failed' if plus_error else 'reconstructed', grid=grid.info(), fusion=method,
-                    coordinate_frame=calibration.get('world_frame', 'W'), seed=seed, input_order=order,
-                    processing_order_frame_ids=[row['frame_id'] for row in profile],
-                    branch_fusion={'A': method, **({'B': plus_method} if 'B' in results else {})},
-                    observation_semantics=dict(coverage='positive interpolation support weight',
-                        direct_samples='nearest voxel associated with an input pixel; not exact center measurement',
-                        support_frames='number of frames with positive kernel support at the voxel'),
-                    compounding='mean', fill_holes=False, used_frames=sweep.ids[selected].tolist(),
-                    holdout_frames=sweep.ids[holdout].tolist(), coverage='1 = observed, 0 = unknown',
-                    reference_status='known reference on observed voxels' if reference else 'no independent reference',
-                    branches=list(results), metrics=rows)
-    manifest['performance_A']['process_peak_memory_bytes'] = peak_memory_bytes()
-    manifest['performance_A']['peak_memory_scope'] = 'process lifetime through grayscale run; excludes later label fusion'
-    write_json(out/'manifest.json', manifest)
-    print(f"{out} | {manifest['status']} | {int(selected.sum())} frames | grid XYZ {grid.size} | {list(results)}")
-    if plus_error:
-        raise RuntimeError(f'PLUS 未完成，A 已保存。{plus_error}')
-
-    if 'ct_target' in manifest:
-        for branch in results:
-            fuse_predictions(out, out / manifest['synthetic_frame_labels'], out / f'fused_{branch}',
-                             branch, smooth_iterations, reduction)
-    elif fuse_labels and sweep.metadata['kind'] == 'analytic phantom':
-        thyroid = out / 'analytic_thyroid_frames.h5'
-        write_phantom_predictions(thyroid, sweep, matrices, 'thyroid')
-        for branch in results:
-            fuse_predictions(out, prediction_file, out / f'fused_{branch}', branch)
-            fuse_predictions(out, thyroid, out / f'fused_{branch}_thyroid', branch)
-
-
-def peak_memory_bytes():
-    if sys.platform == 'win32':
-        import ctypes
-        from ctypes import wintypes
-
-        class Counters(ctypes.Structure):
-            _fields_ = [('cb', wintypes.DWORD), ('PageFaultCount', wintypes.DWORD)] + [
-                (name, ctypes.c_size_t) for name in ('PeakWorkingSetSize', 'WorkingSetSize', 'QuotaPeakPagedPoolUsage',
-                    'QuotaPagedPoolUsage', 'QuotaPeakNonPagedPoolUsage', 'QuotaNonPagedPoolUsage',
-                    'PagefileUsage', 'PeakPagefileUsage')]
-
-        counters = Counters()
-        counters.cb = ctypes.sizeof(counters)
-        query = ctypes.windll.psapi.GetProcessMemoryInfo
-        query.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
-        if not query(wintypes.HANDLE(-1), ctypes.byref(counters), counters.cb):
-            raise ctypes.WinError()
-        return int(counters.PeakWorkingSetSize)
-    import resource
-    value = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    return int(value if sys.platform == 'darwin' else value * 1024)
+            export_masks(out, structures(*xyz), 'analytic voxel centers', out / 'structures',
+                         branch='B', reduction=reduction, validation_status='synthetic_reference')
+            manifest['structures'] = 'structures/structures.json'
+    if predictions:
+        manifest['synthetic_frame_labels'] = [p.name for p in predictions]
+        fuse_run(out, predictions, out / 'fused', reduction)
+        manifest['structures'] = 'fused/structures/structures.json'
+        if target:
+            manifest['ct_reference'] = ct_metrics(out, target, grid.spacing)
+    write_json(path, manifest)
