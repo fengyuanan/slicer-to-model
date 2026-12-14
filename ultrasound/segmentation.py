@@ -1,3 +1,6 @@
+from shutil import copyfile
+from time import perf_counter
+
 import numpy as np
 import SimpleITK as sitk
 from scipy.ndimage import binary_dilation
@@ -5,13 +8,77 @@ from scipy.ndimage import binary_dilation
 from core.io import write_image, write_json
 from core.mesh import field_mesh
 from core.spatial import image_affine, mask_geometry
+from core.surface_distance import SAMPLE_SEED, SAMPLES_PER_DIRECTION, sample_to_surface
 
 
 LABELS = {'thyroid': 1, 'nodule': 2, 'carotid': 3, 'jugular': 4, 'trachea': 5, 'esophagus': 6}
 
 
+def _mesh_topology(mesh):
+    stats = dict(faces=mesh.n_cells, valid=False)
+    if not mesh.n_cells or not mesh.is_all_triangles or not np.isfinite(mesh.points).all():
+        return stats
+    open_edges = mesh.n_open_edges  # PyVista 同时计入边界边和非流形边。
+    areas = mesh.compute_cell_sizes(length=False, volume=False)['Area']
+    connected = mesh.connectivity()
+    faces = np.bincount(connected.cell_data['RegionId'])
+    vertices = np.bincount(connected.point_data['RegionId'])
+    stats.update(components=len(faces), component_faces=faces.tolist(), open_or_nonmanifold_edges=open_edges)
+    if not open_edges:
+        # 每条边有两个邻接三角形，故每个分量的 V-E+F = V-F/2。
+        stats['component_euler'] = (vertices - faces // 2).tolist()
+        volume = float(mesh.volume)
+        stats['valid'] = bool(np.isfinite(areas).all() and (areas > 0).all() and np.isfinite(volume) and volume > 0)
+        if stats['valid']:
+            stats['volume_mm3'] = volume
+    return stats
+
+
+def _reduce_mesh(raw, reduction, report):
+    report.update(method='decimate_pro_preserve_topology', status='fallback_raw', raw=_mesh_topology(raw))
+    if not report['raw']['valid']:
+        report['reason'] = 'invalid_raw_mesh'
+        return raw
+
+    start = perf_counter()
+    try:
+        candidate = raw.copy().decimate_pro(reduction, preserve_topology=True)
+    except (RuntimeError, ValueError) as exc:
+        report.update(reason='decimation_error', error=str(exc), decimation_seconds=perf_counter() - start)
+        return raw
+    report['decimation_seconds'] = perf_counter() - start
+
+    start = perf_counter()
+    before, after = report['raw'], _mesh_topology(candidate)
+    report['candidate'] = after
+    if not after['valid']:
+        report['reason'] = 'invalid_candidate_mesh'
+    elif sorted(before['component_euler']) != sorted(after['component_euler']):
+        report['reason'] = 'component_topology_changed'
+    elif after['faces'] >= before['faces']:
+        report['reason'] = 'no_face_reduction'
+    else:
+        rng = np.random.default_rng(SAMPLE_SEED)
+        directions = {}
+        for key, source, target in (('raw_to_reduced', raw, candidate), ('reduced_to_raw', candidate, raw)):
+            distances = sample_to_surface(source, target, rng, SAMPLES_PER_DIRECTION)
+            directions[key] = dict(p95_mm=float(np.percentile(distances, 95)), max_mm=float(distances.max()))
+        report.update(status='reduced', actual_reduction=1 - after['faces'] / before['faces'],
+                      volume_change_pct=100 * (after['volume_mm3'] / before['volume_mm3'] - 1),
+                      surface_error=dict(samples_per_direction=SAMPLES_PER_DIRECTION, seed=SAMPLE_SEED,
+                                         hd95_mm=max(d['p95_mm'] for d in directions.values()),
+                                         sampled_max_mm=max(d['max_mm'] for d in directions.values()), **directions))
+    report['evaluation_seconds'] = perf_counter() - start
+    return candidate if report['status'] == 'reduced' else raw
+
+
 def export_masks(run, masks, source, output, branch='A', smooth_iterations=0, reduction=0., *,
                  coverage_path=None, validation_status=None, coordinate_frame='W'):
+    # 旧调用方仍按位置传 0，待 CLI 与重建入口一并迁移后移除参数。
+    if smooth_iterations != 0:
+        raise ValueError('超声网格已移除 Taubin 平滑，请省略平滑设置或传 0')
+    if not 0 <= reduction < 1:
+        raise ValueError('删面比例须在 [0,1)')
     coverage_path = coverage_path or run/f'coverage_{branch}.mha'
     coverage_image = sitk.ReadImage(str(coverage_path))
     coverage = sitk.GetArrayFromImage(coverage_image).astype(bool)
@@ -46,24 +113,27 @@ def export_masks(run, masks, source, output, branch='A', smooth_iterations=0, re
         padded = np.pad(mask, 1)
         padded_affine = affine.copy()
         padded_affine[:3, 3] -= affine[:3, :3].sum(axis=1)
+        start = perf_counter()
         raw = field_mesh(0.5 - padded.astype(np.float32), padded, padded_affine)
-        processed = raw
-        if smooth_iterations:
-            processed = processed.smooth_taubin(n_iter=smooth_iterations)
-        if reduction:
-            processed = processed.decimate_pro(reduction, preserve_topology=True)
-        raw.save(output/f'{name}_raw.stl')
-        processed.save(output/f'{name}.stl')
+        report = dict(status='not_requested', marching_cubes_seconds=perf_counter() - start, raw=dict(faces=raw.n_cells))
+        raw_path, stl_path = output/f'{name}_raw.stl', output/f'{name}.stl'
+        raw.save(raw_path)
+        processed = _reduce_mesh(raw, reduction, report) if reduction else raw
+        if processed is raw:
+            copyfile(raw_path, stl_path)
+        else:
+            processed.save(stl_path)
         reaches_edge = any(np.take(mask, [0, -1], axis=i).any() for i in range(3))
         rec.update(status='exported', center_xyz_mm=center.tolist(),
                    touches_unknown=bool(reaches_edge or np.any(binary_dilation(mask) & ~coverage)),
                    voxel_volume_mm3=float(count * voxel_volume), raw_surface_mm2=float(raw.area),
                    surface_mm2=float(processed.area), raw_mesh_volume_mm3=float(raw.volume),
-                   mesh_volume_mm3=float(processed.volume), raw_stl=f'{name}_raw.stl', stl=f'{name}.stl')
+                   mesh_volume_mm3=float(processed.volume), raw_stl=raw_path.name, stl=stl_path.name,
+                   mesh_reduction=report)
         bounds_field = 'bbox_local_mm' if coordinate_frame == 'local' else 'bbox_world_mm'
         rec[bounds_field] = box.tolist()
     write_json(output/'structures.json', dict(branch=branch, units='mm', coordinate_frame=coordinate_frame,
                mesh_coordinates=f'numeric {coordinate_frame} XYZ; same as MHA physical coordinates',
                slicer_stl_import='LPS (numerical storage convention only)', masks='independent binary, overlap allowed',
-               coverage=str(coverage_path.resolve()), smooth_taubin_iterations=smooth_iterations,
+               coverage=str(coverage_path.resolve()),
                decimate_reduction=reduction, structures=records))
