@@ -41,6 +41,9 @@ def main():
     commands = parser.add_subparsers(dest='action', required=True)
     ct_parser = ct_cli.build_parser(commands.add_parser('ct', help='CT 掩膜重建与 STL 评估'))
     import_parser = ct_import.build_parser(commands.add_parser('ct-import', help='从 ZIP 导入 DICOM、PNG 并导出 NRRD'))
+    selection = commands.add_parser('select-frames', help='固定 TUM 四段 0° 候选帧和每段一帧的留出集')
+    selection.add_argument('directory', type=Path, nargs='?', default=Path('data/ultrasound/thyroid_phantom'))
+    selection.add_argument('--out', type=Path, help='新建的清单目录')
     for name, help_text in [('inspect', '读取并同步真实 B-mode'), ('reconstruct', '重建外参已知的真实扫查'),
                             ('demo', '运行合成仿体或 CT 斜切片基准')]:
         sub = commands.add_parser(name, help=help_text)
@@ -143,6 +146,14 @@ def main():
         return ct_cli.run(args, ct_parser)
     if args.action == 'ct-import':
         return ct_import.run(args, import_parser)
+    if args.action == 'select-frames':
+        from .selection import ZERO_DEGREE_SWEEPS, select_frames
+        out = args.out or output_path('selection')
+        sources = [(args.directory / name, sweep_id, 0) for name, sweep_id in ZERO_DEGREE_SWEEPS]
+        result = select_frames(sources, out)
+        print(f"{out / 'manifest.json'} | {result['total']} frames | {result['valid_pose']} valid | "
+              f"{result['holdout']} held out | {result['candidates']} candidates")
+        return
     if args.action == 'import-annotations':
         from .evaluation import import_annotations
         print(import_annotations(args.template, args.reference, args.out))
