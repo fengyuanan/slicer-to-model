@@ -243,7 +243,7 @@ def load_plus_run(manifest_path) -> PlusRun:
     files['manifest'] = path
     multiple = 'sequence_index' in files
     if not multiple:
-        if not manifest['source'] or not manifest['calibration'].get('source'):
+        if not isinstance(manifest['source'], dict) or not manifest['source'] or not manifest['calibration'].get('source'):
             raise ValueError('PLUS 单段清单缺少来源或标定来源')
         files['frame_transforms'] = path.parent / manifest['frame_transforms']
     images = {name: sitk.ReadImage(str(files[name])) for name in
@@ -275,14 +275,18 @@ def load_plus_run(manifest_path) -> PlusRun:
     used, holdout = manifest['used_frames'], manifest['holdout_frames']
     all_ids = used + holdout
     if (len(set(all_ids)) != len(all_ids)
-            or any(type(i) is not int or not 0 <= i < manifest['source_frames'] for i in all_ids)
+            or any(type(i) is not int or i < 0 for i in all_ids)
             or not used or plus['fused_frames'] != len(used) or plus['sequence_frames'] != len(used)):
         raise ValueError('PLUS 使用帧、留出帧或实际融合帧数不一致')
     with np.load(files['frame_transforms'], allow_pickle=False) as transforms:
-        if (not np.array_equal(transforms['frame_id'][transforms['selected']], used)
-                or not np.array_equal(transforms['frame_id'][transforms['holdout']], holdout)
-                or np.any(transforms['selected'] & transforms['holdout'])
-                or not np.all(transforms['valid_pose'][transforms['selected']])):
+        ids = transforms['frame_id']
+        selected, valid, heldout = (transforms[key] for key in ('selected', 'valid_pose', 'holdout'))
+        # frame_id 为原文件帧号，段长度只约束档案行数。
+        if (ids.shape != (manifest['source_frames'],) or ids.dtype.kind not in 'iu'
+                or len(np.unique(ids)) != len(ids) or np.any(ids < 0)
+                or any(mask.shape != ids.shape or mask.dtype != np.dtype(bool) for mask in (selected, valid, heldout))
+                or not np.array_equal(ids[selected], used) or not np.array_equal(ids[heldout], holdout)
+                or np.any(selected & heldout) or np.any((selected | heldout) & ~valid)):
             raise ValueError('PLUS 帧变换记录与清单划分不一致')
     # 帧划分同时核对实际 PLUS 序列头，避免仅清单与变换档案彼此一致。
     sequence_ids = [int(header[f'Seq_Frame{i:04d}_SourceFrameId']) for i in range(len(used))]

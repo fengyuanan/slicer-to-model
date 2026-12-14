@@ -190,6 +190,32 @@ class PlusRunOptimizationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '帧变换'):
             load_plus_run(self.path)
 
+    def test_accepts_original_file_frame_numbers_above_segment_length(self):
+        self.manifest['used_frames'], self.manifest['holdout_frames'] = [529, 531], [530]
+        self.write_manifest()
+        np.savez(self.source / 'transforms.npz', frame_id=[529, 530, 531], selected=[True, False, True],
+                 holdout=[False, True, False], valid_pose=[True, True, True])
+        sequence = self.source / 'sequence.mha'
+        sequence.write_bytes(sequence.read_bytes().replace(b'SourceFrameId = 0', b'SourceFrameId = 529')
+                             .replace(b'SourceFrameId = 2', b'SourceFrameId = 531'))
+        run = load_plus_run(self.path)
+        self.assertEqual(run.provenance['split']['used_frames'], [529, 531])
+        self.assertEqual(run.provenance['split']['holdout_frames'], [530])
+
+    def test_rejects_wrong_archive_length_and_invalid_heldout_pose(self):
+        for ids, selected, heldout, valid in (([0, 1], [True, True], [False, False], [True, True]),
+                                              ([0, 1, 2], [True, False, True], [False, True, False], [True, False, True])):
+            with self.subTest(ids=ids):
+                np.savez(self.source / 'transforms.npz', frame_id=ids, selected=selected, holdout=heldout, valid_pose=valid)
+                with self.assertRaisesRegex(ValueError, '帧变换'):
+                    load_plus_run(self.path)
+
+    def test_rejects_nonmetadata_source(self):
+        self.manifest['source'] = 'source name without metadata'
+        self.write_manifest()
+        with self.assertRaisesRegex(ValueError, '来源'):
+            load_plus_run(self.path)
+
     def test_rejects_sequence_with_a_holdout_frame(self):
         sequence = self.source / 'sequence.mha'
         sequence.write_bytes(sequence.read_bytes().replace(b'SourceFrameId = 2', b'SourceFrameId = 1'))
