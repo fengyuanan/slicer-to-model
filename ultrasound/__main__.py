@@ -70,6 +70,7 @@ def main():
             sub.add_argument('--spacing', type=float, default=1.)
             sub.add_argument('--plus', type=Path, default=DEFAULT_PLUS, help='PLUS VolumeReconstructor 可执行文件')
             sub.add_argument('--holdout', type=int, default=0, help='从中间留出 N 个有效帧，用于重投影')
+    commands.choices['reconstruct'].add_argument('--selection', type=Path, help='使用 select-frames 冻结的原帧清单')
     demo = commands.choices['demo']
     demo.add_argument('--seed', type=int, default=42)
     demo.add_argument('--ct', type=Path, help='从 CT 体数据采样斜切片，以同一 CT 为参考')
@@ -79,7 +80,7 @@ def main():
     evaluation.add_argument('predictions', type=Path)
     evaluation.add_argument('--reference', type=Path, required=True, help='包含来源与逐帧 mask 路径的 JSON')
     evaluation.add_argument('--out', type=Path)
-    annotations = commands.add_parser('import-annotations', help='把带来源的原图 PNG 标注转换为逐类融合 HDF5')
+    annotations = commands.add_parser('import-annotations', help='把原图 PNG 或复核页轮廓转换为逐类融合 HDF5')
     annotations.add_argument('template', type=Path, help='同批预测 HDF5，用于核对原图尺寸和来源')
     annotations.add_argument('--reference', type=Path, required=True)
     annotations.add_argument('--out', type=Path, required=True, help='新建的输出 HDF5 路径')
@@ -182,6 +183,9 @@ def main():
         return
     if args.action == 'demo' and args.ct_mask and not args.ct:
         parser.error('--ct-mask 需要同时提供 --ct')
+    if args.action == 'reconstruct' and args.selection:
+        if args.holdout:
+            parser.error('--selection 已指定留出帧，不能另设 --holdout')
     if args.action == 'demo' and args.fuse_labels and args.ct and not args.ct_mask:
         parser.error('CT 标签融合需要 --ct-mask NAME=FILE')
     if not 0 <= getattr(args, 'reduction', 0.) < 1:
@@ -238,9 +242,11 @@ def main():
         return
     out = args.out or output_path(args.action)
     options = {}
+    if args.action == 'reconstruct':
+        options['selection'] = args.selection
     if args.action != 'inspect':
         exe = Path(shutil.which(str(args.plus)) or args.plus).resolve()
-        options = dict(spacing=args.spacing, plus=exe, holdout_count=args.holdout)
+        options.update(spacing=args.spacing, plus=exe, holdout_count=args.holdout)
     if args.action == 'demo':
         import numpy as np
         try:

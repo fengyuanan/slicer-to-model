@@ -80,7 +80,9 @@ def fuse_on_grid(run, predictions, frame_records, output, *, branch='B', coverag
                 raise ValueError(f'{label} 的概率阈值不一致')
             state['inputs'].append(dict(path=_relative_path(path, output), sha256=digest(path), source=str(meta['source']),
                                        validation_status=str(meta['validation_status']),
-                                       **{k: str(meta[k]) for k in ('model_revision', 'weights_sha256', 'weights_license')
+                                       **{k: str(meta[k]) for k in ('model_revision', 'weights_sha256', 'weights_license',
+                                                                  'reviewer', 'version', 'selection_sha256',
+                                                                  'prediction_sha256')
                                           if k in meta}))
             ids, pixels = source['frame_id'][:], source['probability']
             if len(ids) != len(pixels) or ('label_state' in source and len(source['label_state']) != len(ids)):
@@ -101,6 +103,10 @@ def fuse_on_grid(run, predictions, frame_records, output, *, branch='B', coverag
                 if label_state not in ('labeled', 'reviewed_empty', 'missing', 'unreviewed', 'low_confidence'):
                     raise ValueError(f'未知标签状态 {label_state}')
                 provenance = dict(frame_source, label_state=label_state)
+                if 'candidate_seen' in source:
+                    provenance['candidate_seen'] = bool(source['candidate_seen'][row])
+                if 'instance_id' in source:
+                    provenance['instance_id'] = source['instance_id'].asstr()[row] or None
                 if label_state in ('missing', 'unreviewed', 'low_confidence'):
                     state['skipped'].append(provenance)
                     continue

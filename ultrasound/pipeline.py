@@ -8,7 +8,7 @@ import numpy as np
 import SimpleITK as sitk
 from PIL import Image
 
-from core.io import digest, read_json, write_json
+from core.io import digest as file_digest, read_json, write_json
 from core.metrics import mask_metrics
 from .geometry import calibrated_poses, pose_quaternions
 from .phantom import structures
@@ -17,12 +17,13 @@ from .plus import reconstruct_plus
 from .probability import fuse_on_grid, write_phantom_predictions
 from .reconstruction import difference, holdout_error
 from .segmentation import export_masks
+from .selection import frozen_split
 
 
 def versions():
     git = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=Path(__file__).resolve().parent, capture_output=True, text=True)
     root = Path(__file__).resolve().parent.parent
-    sources = {str(path.relative_to(root)): digest(path)
+    sources = {str(path.relative_to(root)): file_digest(path)
                for folder in ('core', 'ct', 'ultrasound') for path in sorted((root / folder).glob('*.py'))}
     return dict(python=sys.version.split()[0], packages={p: version(p) for p in ('numpy', 'scipy', 'h5py', 'SimpleITK')},
                 source_sha256=sources,
@@ -146,17 +147,29 @@ def ct_metrics(out, target, spacing):
 
 
 def run(out, sweep, calibration, *, inspect=False, digest=None, spacing=1., plus=None,
-        reference=None, holdout_count=0, reduction=0., fuse_labels=False):
+        reference=None, holdout_count=0, reduction=0., fuse_labels=False, selection=None):
     valid = sweep.reasons == 'ok'
     indices = np.flatnonzero(valid)
     reconstruct = not inspect and bool(calibration)
     if reconstruct and not 0 <= holdout_count < len(indices):
         raise ValueError(f'有效帧 {len(indices)}，需至少保留一帧用于融合')
-    holdout = np.zeros_like(valid)
-    start = (len(indices) - holdout_count) // 2
-    holdout[indices[start:start + holdout_count]] = True
-    selected = valid & ~holdout if reconstruct else np.zeros_like(valid)
+    if selection:
+        if holdout_count:
+            raise ValueError('不能更改冻结的留出集')
+        plan = read_json(selection)
+        selected, holdout = frozen_split(plan, sweep, digest)
+    else:
+        holdout = np.zeros_like(valid)
+        start = (len(indices) - holdout_count) // 2
+        holdout[indices[start:start + holdout_count]] = True
+        selected = valid & ~holdout
+    if not reconstruct:
+        selected[:] = False
     manifest, matrices = describe(out, sweep, calibration, selected, holdout, digest)
+    if selection:
+        manifest['selection'] = dict(run_id=plan['run_id'], sha256=file_digest(selection),
+                                     holdout_frames=sweep.ids[holdout].tolist())
+        write_json(out / 'manifest.json', manifest)
     if not reconstruct:
         print(f"{out} | {manifest['status']} | {valid.sum()}/{len(valid)} valid poses")
         return

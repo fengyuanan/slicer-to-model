@@ -124,6 +124,26 @@ class MultiOrganDeliveryTests(FileTestCase):
         result = evaluate_predictions(pred, ref, root / 'score')
         self.assertEqual((result['frames'], result['correctly_empty_frames'], result['skipped_frames']), (1, 1, 2))
 
+    def test_manual_contours_round_trip_and_heldout_frames_stay_out(self):
+        template = self.root / 'pred.h5'
+        with h5py.File(template, 'w') as f:
+            f.attrs.update(source_sha256='s2', sweep_id=2, first_valid_row=10, label='nodule', threshold=.6)
+            f['frame_id'] = [599, 614]
+            f.create_dataset('probability', (2, 593, 379), dtype='f4')
+        frames = [dict(frame_id=599, split='candidate', label_state='labeled', candidate_seen=True,
+                       polygons=[[[20, 31], [22, 31], [22, 34], [20, 34]]]),
+                  dict(frame_id=614, split='holdout', label_state='reviewed_empty')]
+        ref = self.root / 'ref.json'
+        write_json(ref, dict(source='example', source_sha256='s2', sweep_id=2,
+                             first_valid_row=10, label='nodule', frames=frames))
+        path = import_annotations(template, ref, self.root / 'masks.h5')
+        with h5py.File(path, 'r') as f:
+            self.assertEqual(f['frame_id'][:].tolist(), [599])
+            self.assertEqual(f['probability'][0].sum(), 12)
+            self.assertTrue(f['probability'][0, 31:35, 20:23].all())
+        with self.assertRaisesRegex(ValueError, '独立评价'):
+            evaluate_predictions(template, ref, self.root / 'scores')
+
 
 if __name__ == '__main__':
     unittest.main()

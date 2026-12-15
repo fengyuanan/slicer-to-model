@@ -113,6 +113,8 @@ def export_package(run, structures, out):
                        plus=dict(version=plus['version'], settings=plus['settings'], files=files,
                                  fused_frames=plus['fused_frames'], observation=plus['observation']),
                        reference_status='independent_reference_not_supplied')
+        if 'selection' in manifest:
+            summary['selection'] = manifest['selection']
         summary['tables'] = write_tables(package, summary, records)
         write_json(package / 'delivery.json', summary)
         package.replace(out)

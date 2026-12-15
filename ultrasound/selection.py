@@ -3,6 +3,7 @@ from collections import Counter
 from math import isfinite
 
 import h5py
+import numpy as np
 
 from core.io import digest, write_json
 from .openhrf import read_sweep
@@ -14,6 +15,34 @@ ZERO_DEGREE_SWEEPS = (
     ('longitudinal_scan_1.hdf5', 3),
     ('longitudinal_scan_2.hdf5', 3),
 )
+
+
+def frozen_split(plan, sweep, file_sha256):
+    """按原帧身份提取本段，子集不重选留出帧。"""
+    sha = sweep.metadata.get('source_sha256') or file_sha256
+    identity = sha, sweep.sweep_id
+    rows = [r for r in plan['frames'] if (r['source_sha256'], r['sweep_id']) == identity]
+    by_id = {row['frame_id']: row for row in rows}
+    if plan.get('stage') != 'frame_selection' or not rows or len(rows) != len(by_id):
+        raise ValueError('选帧清单缺少对应源扫查或原帧标识重复')
+    selected = np.zeros(len(sweep.ids), dtype=bool)
+    holdout = np.zeros_like(selected)
+    for i, fid in enumerate(sweep.ids):
+        row = by_id.get(int(fid))
+        reason = None if sweep.reasons[i] == 'ok' else str(sweep.reasons[i])
+        if not row or reason != row['exclusion_reason']:
+            raise ValueError(f'原帧 {fid} 不在冻结清单中或同步状态已改变')
+        if reason:
+            if row['split'] != 'excluded':
+                raise ValueError(f'原帧 {fid} 位姿无效，不能参与融合或留出')
+            continue
+        if row['split'] not in ('candidate', 'holdout'):
+            raise ValueError(f'原帧 {fid} 的选帧状态无效')
+        selected[i] = row['split'] == 'candidate'
+        holdout[i] = row['split'] == 'holdout'
+    if not selected.any():
+        raise ValueError('冻结清单中本段没有可用于融合的帧')
+    return selected, holdout
 
 
 def select_frames(sources, out):

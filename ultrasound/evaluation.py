@@ -1,6 +1,6 @@
 import h5py
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -27,6 +27,19 @@ def annotation_rows(reference):
 
 
 def annotation_mask(root, item, shape):
+    if item.get('polygons'):
+        if item.get('mask') or item.get('label_state') == 'reviewed_empty':
+            raise ValueError('轮廓不能同时指定 PNG 或已复核为空')
+        height, width = shape
+        layer = Image.new('L', (width, height))
+        draw = ImageDraw.Draw(layer)
+        for polygon in item['polygons']:
+            xy = np.asarray(polygon)
+            if (xy.ndim != 2 or xy.shape[1] != 2 or len(xy) < 3 or xy.dtype.kind not in 'iu'
+                    or (xy < 0).any() or (xy >= [width, height]).any()):
+                raise ValueError('轮廓需要至少三个原图范围内的整数像素坐标')
+            draw.polygon(xy.ravel().tolist(), fill=1)
+        return np.asarray(layer) != 0
     if item.get('label_state') == 'reviewed_empty' and not item.get('mask'):
         return np.zeros(shape, dtype=bool)
     if not item.get('mask'):
@@ -47,7 +60,9 @@ def import_annotations(template, references, output):
     reference = read_json(references)
     if not reference.get('source') or not reference.get('frames') or reference.get('label') not in LABELS:
         raise ValueError('标注需要来源 source、有效 label 和非空 frames')
-    frames = annotation_rows(reference)
+    frames = [r for r in annotation_rows(reference) if r.get('split', 'candidate') == 'candidate']
+    if not frames:
+        raise ValueError('留出帧和位姿无效帧只作二维复核，无可融合标注')
     ids = [item['frame_id'] for item in frames]
     if output.exists():
         raise FileExistsError(output)
@@ -65,6 +80,12 @@ def import_annotations(template, references, output):
             dest.attrs.update(label=reference['label'], source=reference['source'], threshold=.5,
                               validation_status=reference.get('validation_status', 'supplied_annotation_unreviewed'),
                               annotation_manifest=str(references.resolve()))
+            for field in ('reviewer', 'version', 'selection_sha256', 'prediction_sha256'):
+                if field in reference:
+                    dest.attrs[field] = reference[field]
+            dest['candidate_seen'] = [bool(item.get('candidate_seen')) for item in frames]
+            dest['instance_id'] = np.asarray([str(item.get('instance_id') or '') for item in frames],
+                                             dtype=h5py.string_dtype())
             dest['frame_id'] = ids
             dest['label_state'] = np.array([item.get('label_state', 'labeled') for item in frames],
                                            dtype=h5py.string_dtype())
@@ -73,7 +94,7 @@ def import_annotations(template, references, output):
             for row, item in enumerate(frames):
                 if item['frame_id'] not in lookup:
                     raise ValueError(f'模板缺少帧 {item["frame_id"]}')
-                probabilities[row] = annotation_mask(references.parent, item, shape)
+                probabilities[row] = annotation_mask(references.parent, item, shape).astype(np.uint8)
             if 'frame_time_s' in source:
                 dest['frame_time_s'] = [source['frame_time_s'][lookup[fid]] for fid in ids]
         staged.replace(output)
@@ -93,6 +114,8 @@ def evaluate_predictions(predictions, references, out):
         frame_ids = source['frame_id'][:]
         lookup = {int(fid): i for i, fid in enumerate(frame_ids)}
         frames = annotation_rows(reference)
+        if any(item.get('candidate_seen') for item in frames):
+            raise ValueError('已查看模型候选的复核记录不能作为独立评价参考')
         if len(lookup) != len(frame_ids):
             raise ValueError('帧号须唯一，避免重复评价或覆盖原始帧')
         first = int(source.attrs['first_valid_row'])

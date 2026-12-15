@@ -3,8 +3,8 @@ import numpy as np
 
 from core.io import digest, read_json
 from tests import FileTestCase
-from ultrasound.openhrf import IMAGE, POSE, SCAN
-from ultrasound.selection import select_frames
+from ultrasound.openhrf import IMAGE, POSE, SCAN, read_sweep
+from ultrasound.selection import frozen_split, select_frames
 
 
 def write_scan(path, intensity, count=5, first=0, source_sha=None):
@@ -42,3 +42,11 @@ class FrameSelectionTests(FileTestCase):
         self.assertEqual([(r['file'], r['frame_id']) for r in rows if r['split'] == 'holdout'],
                          [('left.h5', 1), ('right.h5', 1)])
         self.assertEqual([r['candidate_order'] for r in rows], [0, None, 1, 2, None, 3, None, 4, 5, None])
+        with h5py.File(subset, 'r') as file:
+            sweep = read_sweep(file, 2, 0, None)
+            selected, held = frozen_split(result, sweep, digest(subset))
+            self.assertEqual(sweep.ids[held].tolist(), [1])
+            self.assertEqual(sweep.ids[selected].tolist(), [2, 3])
+            sweep.metadata['source_sha256'] = 'unknown'
+            with self.assertRaisesRegex(ValueError, '源扫查'):
+                frozen_split(result, sweep, digest(subset))
