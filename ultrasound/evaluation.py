@@ -62,12 +62,14 @@ def import_annotations(template, references, output):
         raise ValueError('标注需要来源 source、有效 label 和非空 frames')
     frames = [r for r in annotation_rows(reference) if r.get('split', 'candidate') == 'candidate']
     if not frames:
-        raise ValueError('留出帧和位姿无效帧只作二维复核，无可融合标注')
+        raise ValueError('留出帧、位姿无效帧和外部截图只作二维复核，无可融合标注')
     ids = [item['frame_id'] for item in frames]
     if output.exists():
         raise FileExistsError(output)
     output.parent.mkdir(parents=True, exist_ok=True)
     with h5py.File(template, 'r') as source, TemporaryDirectory(dir=output.parent) as temp:
+        if source.attrs.get('scope') == 'external_2d_only':
+            raise ValueError('外部截图没有标定位姿，只作二维复核')
         key = 'synthetic_source' if 'synthetic_source' in source.attrs else 'source_sha256'
         for field in (key, 'sweep_id', 'first_valid_row'):
             if reference.get(field) != source.attrs[field]:

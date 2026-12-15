@@ -46,6 +46,11 @@ class StillReviewTests(FileTestCase):
         self.assertEqual(result['skipped_frames'], 3)
         with self.assertRaisesRegex(ValueError, '二维'):
             import_annotations(pred, ref, self.root / 'fusion.h5')
+        # 手工整理标注时遗漏 split 也不能把独立截图当作已跟踪帧。
+        review['frames'][2].pop('split')
+        write_json(ref, review)
+        with self.assertRaisesRegex(ValueError, '标定位姿'):
+            import_annotations(pred, ref, self.root / 'fusion.h5')
         review['frames'][2]['candidate_seen'] = True
         write_json(ref, review)
         with self.assertRaisesRegex(ValueError, '独立评价'):
