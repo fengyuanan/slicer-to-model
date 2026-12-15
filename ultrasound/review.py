@@ -13,6 +13,18 @@ from .openhrf import read_sweep
 from .probability import matching_probability
 
 
+def save_review_image(path, image, mask):
+    Image.fromarray(image).save(path)
+    if mask is None:
+        return None
+    count = int(mask.sum())
+    if count:
+        overlay = np.zeros((*mask.shape, 4), dtype=np.uint8)
+        overlay[mask & ~binary_erosion(mask, iterations=2)] = [255, 177, 63, 255]
+        Image.fromarray(overlay).save(path.with_name(path.stem + '_outline.png'))
+    return count
+
+
 def build_review(selection, directory, predictions, out):
     plan = read_json(selection)
     out.mkdir(parents=True, exist_ok=False)
@@ -44,13 +56,8 @@ def build_review(selection, directory, predictions, out):
                     fid = row['frame_id']
                     mask = probs[i] >= threshold
                     mask[:g.first_row] = False
-                    count = int(mask.sum())
                     image = folder / f'{fid}.png'
-                    Image.fromarray(gray).save(image)
-                    if count:
-                        overlay = np.zeros((*g.shape, 4), dtype=np.uint8)
-                        overlay[mask & ~binary_erosion(mask, iterations=2)] = [255, 177, 63, 255]
-                        Image.fromarray(overlay).save(folder / f'{fid}_outline.png')
+                    count = save_review_image(image, gray, mask)
                     entry = dict(frame_id=fid, split=row['split'], pixels=count, image=image.relative_to(out).as_posix())
                     rows.append(dict(file=path.name, source_sha256=sha, sweep_id=key[1], **entry,
                                      exclusion_reason=row['exclusion_reason'], threshold=threshold,
@@ -61,11 +68,14 @@ def build_review(selection, directory, predictions, out):
             print(path.name, len(frames), group['candidates'])
     if len(rows) != plan['total']:
         raise ValueError('复核页需要去重后的整段选帧清单')
+    return write_review(out, rows, dict(selection_sha256=digest(selection), groups=groups))
+
+
+def write_review(out, rows, data):
     with (out / 'frames.csv').open('w', encoding='utf-8-sig', newline='') as stream:
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-    data = dict(selection_sha256=digest(selection), groups=groups)
     write_json(out / 'review.json', data)
     template = Path(__file__).with_name('review.html').read_text(encoding='utf-8')
     payload = json.dumps(data, ensure_ascii=False, allow_nan=False).replace('<', r'\u003c')

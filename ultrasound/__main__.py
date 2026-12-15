@@ -51,6 +51,11 @@ def main():
     review.add_argument('predictions', type=Path, help='各文件名（不含后缀）子目录下的 predictions.h5')
     review.add_argument('--directory', type=Path, default=Path('data/ultrasound/thyroid_phantom'))
     review.add_argument('--out', type=Path)
+    stills = commands.add_parser('review-stills', help='按已核对的取景框和图像类型复核独立 JFIF 截图')
+    stills.add_argument('selection', type=Path, help='匿名清单：分组、截图哈希、像素裁剪框和叠加类型')
+    stills.add_argument('--directory', type=Path, default=Path('data/ultrasound'))
+    stills.add_argument('--weights', type=Path, default=Path('data/ultrasound/models/best_resnet34_seed42.pt'))
+    stills.add_argument('--out', type=Path)
     for name, help_text in [('inspect', '读取并同步真实 B-mode'), ('reconstruct', '重建外参已知的真实扫查'),
                             ('demo', '运行合成仿体或 CT 斜切片基准')]:
         sub = commands.add_parser(name, help=help_text)
@@ -147,6 +152,10 @@ def main():
     if args.action == 'review-frames':
         from .review import build_review
         print(build_review(args.selection, args.directory, args.predictions, args.out or output_path('review')))
+        return
+    if args.action == 'review-stills':
+        from .stills import review_stills
+        print(review_stills(args.selection, args.directory, args.weights, args.out or output_path('stills')))
         return
     if args.action == 'import-annotations':
         from .evaluation import import_annotations

@@ -114,6 +114,12 @@ def evaluate_predictions(predictions, references, out):
         frame_ids = source['frame_id'][:]
         lookup = {int(fid): i for i, fid in enumerate(frame_ids)}
         frames = annotation_rows(reference)
+        if 'evaluation_frame_id' in source:
+            # 截图的测量标记或光标可能泄露目标位置。资格以输入清单为准。
+            eligible = set(source['evaluation_frame_id'][:])
+            frames = [row for row in frames if row['frame_id'] in eligible]
+            if not frames:
+                raise ValueError('没有可独立评价的无叠加灰阶截图')
         if any(item.get('candidate_seen') for item in frames):
             raise ValueError('已查看模型候选的复核记录不能作为独立评价参考')
         if len(lookup) != len(frame_ids):

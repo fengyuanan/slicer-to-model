@@ -93,13 +93,17 @@ def review_panel(samples, threshold, output):
     sheet.save(output)
 
 
-@torch.inference_mode()
-def predict_sweep(sweep, weights, out, input_sha256, device, threshold=THRESHOLD):
+def load_model(weights, device):
     ckpt = torch.load(weights, map_location='cpu', weights_only=True)
     model = NoduleUNet()
     model.load_state_dict(ckpt['model'])
     model.to(device).eval()
-    side = int(ckpt['config']['img_size'])
+    return model, int(ckpt['config']['img_size'])
+
+
+@torch.inference_mode()
+def predict_sweep(sweep, weights, out, input_sha256, device, threshold=THRESHOLD):
+    model, side = load_model(weights, device)
     rows, cols = sweep.geometry.shape
     first = sweep.geometry.first_row
     n = len(sweep.ids)
