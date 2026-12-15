@@ -9,6 +9,37 @@ from core.metrics import mask_surface_distances
 from .geometry import calibrated_poses
 
 
+def annotation_rows(reference):
+    rows = reference['frames']
+    if len({row['frame_id'] for row in rows}) != len(rows):
+        raise ValueError('标注帧号须唯一')
+    usable = []
+    for row in rows:
+        state = row.get('label_state', 'labeled')
+        if state in ('missing', 'unreviewed', 'low_confidence'):
+            continue
+        if state not in ('labeled', 'reviewed_empty'):
+            raise ValueError(f'未知标签状态 {state}')
+        usable.append(row)
+    if not usable:
+        raise ValueError('没有已标注或已复核为空的帧')
+    return usable
+
+
+def annotation_mask(root, item, shape):
+    if item.get('label_state') == 'reviewed_empty' and not item.get('mask'):
+        return np.zeros(shape, dtype=bool)
+    if not item.get('mask'):
+        raise ValueError(f'帧 {item["frame_id"]} 缺少二值 PNG')
+    with Image.open(root / item['mask']) as image:
+        mask = np.asarray(image)
+    if mask.shape != shape or not np.isin(mask, [0, 1, 255]).all():
+        raise ValueError(f'帧 {item["frame_id"]} 需要原图尺寸的单通道二值 PNG')
+    if item.get('label_state') == 'reviewed_empty' and mask.any():
+        raise ValueError('已复核为空的掩膜不能包含前景')
+    return mask != 0
+
+
 def import_annotations(template, references, output):
     """将有来源的原图二值 PNG 转成融合输入，只保存已标注帧。"""
     from .segmentation import LABELS
@@ -16,9 +47,8 @@ def import_annotations(template, references, output):
     reference = read_json(references)
     if not reference.get('source') or not reference.get('frames') or reference.get('label') not in LABELS:
         raise ValueError('标注需要来源 source、有效 label 和非空 frames')
-    ids = [item['frame_id'] for item in reference['frames']]
-    if len(ids) != len(set(ids)):
-        raise ValueError('标注帧号须唯一')
+    frames = annotation_rows(reference)
+    ids = [item['frame_id'] for item in frames]
     if output.exists():
         raise FileExistsError(output)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -36,16 +66,14 @@ def import_annotations(template, references, output):
                               validation_status=reference.get('validation_status', 'supplied_annotation_unreviewed'),
                               annotation_manifest=str(references.resolve()))
             dest['frame_id'] = ids
+            dest['label_state'] = np.array([item.get('label_state', 'labeled') for item in frames],
+                                           dtype=h5py.string_dtype())
             probabilities = dest.create_dataset('probability', (len(ids), *shape), dtype='u1',
                                                 chunks=(1, *shape), compression='lzf')
-            for row, item in enumerate(reference['frames']):
+            for row, item in enumerate(frames):
                 if item['frame_id'] not in lookup:
                     raise ValueError(f'模板缺少帧 {item["frame_id"]}')
-                with Image.open(references.parent / item['mask']) as image:
-                    mask = np.asarray(image)
-                if mask.shape != shape or not np.isin(mask, [0, 1, 255]).all():
-                    raise ValueError(f'帧 {item["frame_id"]} 需要原图尺寸的单通道二值 PNG')
-                probabilities[row] = mask != 0
+                probabilities[row] = annotation_mask(references.parent, item, shape)
             if 'frame_time_s' in source:
                 dest['frame_time_s'] = [source['frame_time_s'][lookup[fid]] for fid in ids]
         staged.replace(output)
@@ -64,21 +92,17 @@ def evaluate_predictions(predictions, references, out):
                 raise ValueError(f'参考标注与预测的 {name} 不一致')
         frame_ids = source['frame_id'][:]
         lookup = {int(fid): i for i, fid in enumerate(frame_ids)}
-        reference_ids = [item['frame_id'] for item in reference['frames']]
-        if len(lookup) != len(frame_ids) or len(set(reference_ids)) != len(reference_ids):
+        frames = annotation_rows(reference)
+        if len(lookup) != len(frame_ids):
             raise ValueError('帧号须唯一，避免重复评价或覆盖原始帧')
         first = int(source.attrs['first_valid_row'])
         threshold = float(source.attrs['threshold'])
-        for item in reference['frames']:
+        for item in frames:
             fid = item['frame_id']
             if fid not in lookup:
                 raise ValueError(f'预测缺少参考帧 {fid}')
-            with Image.open(references.parent / item['mask']) as image:
-                mask = np.asarray(image)
             probability = source['probability'][lookup[fid]]
-            if mask.shape != probability.shape or not np.isin(mask, [0, 1, 255]).all():
-                raise ValueError(f'帧 {fid} 的参考须为原图大小的单通道二值掩膜')
-            actual = mask[first:] != 0
+            actual = annotation_mask(references.parent, item, probability.shape)[first:]
             predicted = probability[first:] >= threshold
             tp = int((actual & predicted).sum())
             fp = int((~actual & predicted).sum())
@@ -95,6 +119,8 @@ def evaluate_predictions(predictions, references, out):
     fp = sum(row['false_positive_pixels'] for row in rows)
     fn = sum(row['false_negative_pixels'] for row in rows)
     result = dict(status='evaluated_against_supplied_reference', reference_source=reference['source'],
+                  label=reference['label'], sweep_id=reference['sweep_id'], **{key: reference[key]},
+                  skipped_frames=len(reference['frames']) - len(frames),
                   evaluation_unit='2D pixels after valid ROI crop', frames=len(rows),
                   dice_micro=2*tp/(2*tp+fp+fn) if 2*tp+fp+fn else None,
                   iou_micro=tp/(tp+fp+fn) if tp+fp+fn else None,

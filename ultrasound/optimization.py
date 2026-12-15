@@ -214,7 +214,10 @@ def load_multisegment_provenance(manifest, files, header):
             or len(used_rows) != manifest['plus']['sequence_frames']
             or int(header['DimSize'].split()[-1]) != len(used_rows)):
         raise ValueError('多段实际融合帧数不一致')
+    # 此格式的源是逐段 MHA；其原图就是已验证的序列平面，不再二次裁剪。
+    width, height, _ = map(int, header['DimSize'].split())
     return dict(geometry_source=manifest['geometry_source'], source_partitions=partitions,
+                image_shape_vu=(height, width), first_valid_row=0,
                 source_segments=sources, sequence_index=index,
                 reference_provenance=dict(source=reference['source'], calibration=reference['calibration']),
                 split=dict(source_frames=count, used_frames=used_rows, holdout_frames=heldout_rows,

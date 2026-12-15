@@ -104,17 +104,25 @@ def fuse_run(run, predictions, out, reduction=0.):
     """只允许实际融合帧贡献标签；同一仿体的留出帧不进入概率累积。"""
     plus_run = load_plus_run(run / 'manifest.json')
     manifest = plus_run.manifest
-    source = manifest['source']
+    index = plus_run.provenance.get('sequence_index')
     with np.load(plus_run.files['frame_transforms']) as archive:
         matrices = archive['T_W_from_cropped_pixel']
-        records = [dict(source_sha256=None if source.get('synthetic_source') else
-                        (source.get('source_sha256') or manifest.get('local_sha256')),
-                        synthetic_source=source.get('synthetic_source'), sweep_id=manifest['sweep_id'],
-                        frame_id=int(archive['frame_id'][i]), image_shape_vu=manifest['image_shape_vu'],
-                        first_valid_row=manifest['first_valid_row'], T_W_from_cropped_pixel=matrices[i])
-                   for i in np.flatnonzero(archive['selected'])]
+        selected = np.flatnonzero(archive['selected'])
+        if index is not None:
+            records = [dict(index['frames'][i], image_shape_vu=plus_run.provenance['image_shape_vu'],
+                            first_valid_row=plus_run.provenance['first_valid_row'],
+                            T_W_from_cropped_pixel=matrices[i]) for i in selected]
+        else:
+            source = manifest['source']
+            ids = archive['frame_id']
+            records = [dict(source_sha256=None if source.get('synthetic_source') else
+                            (source.get('source_sha256') or manifest.get('local_sha256')),
+                            synthetic_source=source.get('synthetic_source'), sweep_id=manifest['sweep_id'],
+                            frame_id=int(ids[i]), image_shape_vu=manifest['image_shape_vu'],
+                            first_valid_row=manifest['first_valid_row'], T_W_from_cropped_pixel=matrices[i])
+                       for i in selected]
     return fuse_on_grid(run, predictions, records, out, reduction=reduction,
-                        coordinate_frame=manifest['coordinate_frame'])
+                        coordinate_frame=manifest.get('coordinate_frame', 'W'))
 
 
 def ct_metrics(out, target, spacing):

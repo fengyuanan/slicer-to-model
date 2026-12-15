@@ -65,7 +65,6 @@ def write_tables(package, manifest, records):
             mask = masks[name]
             count, center, box = mask_geometry(mask, affine)
             volume = float(count * voxel_volume)
-            row.update(voxel_count=count, volume_mm3=volume, volume_ml=volume / 1000)
             if count:
                 for i, axis in enumerate('xyz'):
                     row[f'center_{axis}_mm'] = float(center[i])
@@ -76,11 +75,16 @@ def write_tables(package, manifest, records):
             if not gray.IsSameImageGeometryAs(label_coverage):
                 raise ValueError(f'{name} 标签覆盖与灰度体的物理网格不同')
             observed = sitk.GetArrayFromImage(label_coverage) != 0
+            if np.any(mask & ~observed):
+                raise ValueError(f'{name} 掩膜包含无标签支撑的前景')
+            if observed.any():
+                row.update(voxel_count=count, volume_mm3=volume, volume_ml=volume / 1000)
             for k, layer in enumerate(mask):
-                layer_count = int(layer.sum())
+                supported = int(observed[k].sum())
+                layer_count = int(layer.sum()) if supported else None
                 slices.append(dict(identity, k=k, voxel_count=layer_count,
-                                   area_mm2=float(layer_count * slice_area),
-                                   label_supported_voxels=int(observed[k].sum())))
+                                   area_mm2=float(layer_count * slice_area) if supported else None,
+                                   label_supported_voxels=supported))
             if name == 'nodule':
                 row['within_thyroid_reason'] = 'thyroid_missing_or_coverage_incomplete'
                 if count and 'thyroid' in masks:

@@ -70,6 +70,8 @@ def main():
     np.savez(transforms, frame_id=sweep.ids, frame_time_s=sweep.times, valid_pose=valid, selected=selected,
              holdout=holdout, T_W_from_cropped_pixel=matrices)
     manifest = dict(run_id=out.name, source=sweep.metadata, calibration=calibration,
+                    sweep_id=sweep.sweep_id, coordinate_frame='W', image_shape_vu=sweep.geometry.shape,
+                    first_valid_row=sweep.geometry.first_row,
                     invocation=[sys.executable, '-m', 'ultrasound.plus_regression', *sys.argv[1:]],
                     executable=str(executable), source_frames=len(sweep.ids), valid_pose_frames=int(valid.sum()),
                     used_frames=sweep.ids[selected].tolist(), holdout_frames=sweep.ids[holdout].tolist(),

@@ -46,6 +46,11 @@ def main():
     selection = commands.add_parser('select-frames', help='固定 TUM 四段 0° 候选帧和每段一帧的留出集')
     selection.add_argument('directory', type=Path, nargs='?', default=Path('data/ultrasound/thyroid_phantom'))
     selection.add_argument('--out', type=Path, help='新建的清单目录')
+    review = commands.add_parser('review-frames', help='按冻结清单生成原图、结节候选和离线人工标注页')
+    review.add_argument('selection', type=Path, help='select-frames 生成的 manifest.json')
+    review.add_argument('predictions', type=Path, help='各文件名（不含后缀）子目录下的 predictions.h5')
+    review.add_argument('--directory', type=Path, default=Path('data/ultrasound/thyroid_phantom'))
+    review.add_argument('--out', type=Path)
     for name, help_text in [('inspect', '读取并同步真实 B-mode'), ('reconstruct', '重建外参已知的真实扫查'),
                             ('demo', '运行合成仿体或 CT 斜切片基准')]:
         sub = commands.add_parser(name, help=help_text)
@@ -137,6 +142,10 @@ def main():
         result = select_frames(sources, out)
         print(f"{out / 'manifest.json'} | {result['total']} frames | {result['valid_pose']} valid | "
               f"{result['holdout']} held out | {result['candidates']} candidates")
+        return
+    if args.action == 'review-frames':
+        from .review import build_review
+        print(build_review(args.selection, args.directory, args.predictions, args.out or output_path('review')))
         return
     if args.action == 'import-annotations':
         from .evaluation import import_annotations

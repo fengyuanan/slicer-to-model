@@ -11,7 +11,7 @@ from PIL import Image
 from core.io import read_json, write_image, write_json
 from tests import FileTestCase
 from ultrasound.delivery import export_package
-from ultrasound.evaluation import import_annotations
+from ultrasound.evaluation import evaluate_predictions, import_annotations
 
 
 class MultiOrganDeliveryTests(FileTestCase):
@@ -65,7 +65,17 @@ class MultiOrganDeliveryTests(FileTestCase):
         self.assertNotEqual(records['structures']['thyroid']['coverage'], records['structures']['nodule']['coverage'])
         with (delivery.parent / package['tables']['slices']).open(encoding='utf-8-sig') as handle:
             slices = list(csv.DictReader(handle))
-        self.assertEqual(sum(int(row['voxel_count']) for row in slices), 4)
+        self.assertEqual(sum(int(row['voxel_count']) for row in slices if row['voxel_count'] != 'NA'), 4)
+        self.assertEqual([(r['voxel_count'], r['area_mm2']) for r in slices
+                          if r['label_supported_voxels'] == '0'], [('NA', 'NA')] * 2)
+        # 同一空掩膜：没有观察依据时不能报零，已复核的空区域才是零。
+        empty = np.zeros_like(mask)
+        for index, folder in enumerate(folders):
+            write_image(folder / 'mask.mha', empty, image)
+            write_image(folder / 'coverage.mha', empty + index, image)
+        empty_run = export_package(run, folders, root / 'empty')
+        with (empty_run.parent / 'tables/structures.csv').open(encoding='utf-8-sig') as file:
+            self.assertEqual([r['volume_ml'] for r in csv.DictReader(file)], ['NA', '0.0'])
         with self.assertRaises(ValueError):
             export_package(run, [folders[0], folders[0]], root / 'duplicate')
         self.assertFalse((root / 'duplicate').exists())
@@ -93,6 +103,26 @@ class MultiOrganDeliveryTests(FileTestCase):
         with self.assertRaises(ValueError):
             import_annotations(template, root / 'reference.json', root / 'bad.h5')
         self.assertFalse((root / 'bad.h5').exists())
+
+    def test_reviewed_empty_is_counted_but_uncertain_frames_are_not(self):
+        root = self.root
+        pred = root / 'predictions.h5'
+        with h5py.File(pred, 'w') as file:
+            file.attrs.update(source_sha256='s1', sweep_id=2, first_valid_row=1, label='nodule', threshold=.6)
+            file['frame_id'] = [598, 599, 600]
+            file['probability'] = np.zeros((3, 4, 5), dtype=np.float32)
+        frames = [dict(frame_id=i, label_state=s) for i, s in
+                  [(598, 'unreviewed'), (599, 'reviewed_empty'), (600, 'low_confidence')]]
+        ref = root / 'ref.json'
+        write_json(ref, dict(source='reviewer', source_sha256='s1', sweep_id=2,
+                             first_valid_row=1, label='nodule', frames=frames))
+        import_annotations(pred, ref, root / 'masks.h5')
+        with h5py.File(root / 'masks.h5', 'r') as src:
+            self.assertEqual(src['frame_id'][:].tolist(), [599])
+            self.assertEqual(src['label_state'].asstr()[0], 'reviewed_empty')
+            self.assertFalse(src['probability'][:].any())
+        result = evaluate_predictions(pred, ref, root / 'score')
+        self.assertEqual((result['frames'], result['correctly_empty_frames'], result['skipped_frames']), (1, 1, 2))
 
 
 if __name__ == '__main__':
