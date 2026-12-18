@@ -77,8 +77,11 @@ def evaluate(ver, par, vs, ps):
     if not overlap.any():
         return dict(row, status='no_overlap')
     # 支撑区取自 PLUS 权重；再剔除局部全黑的扇区背景。
-    coords = np.argwhere(overlap & (ndi.maximum_filter(np.where(ps, par, 0), 3) > 0)
-                         & (ndi.maximum_filter(np.where(vs, ver, 0), 3) > 0))
+    roi = ndi.find_objects(overlap.astype(np.uint8))[0]
+    roi = tuple(slice(max(0, r.start - 1), r.stop + 1) for r in roi)
+    signal = overlap[roi] & (ndi.maximum_filter(np.where(ps[roi], par[roi], 0), 3) > 0)
+    signal &= ndi.maximum_filter(np.where(vs[roi], ver[roi], 0), 3) > 0
+    coords = np.argwhere(signal) + [r.start for r in roi]
     if len(coords) < 2 * MIN_SAMPLES:
         return dict(row, status='too_little_signal')
     axis = int(np.argmax(np.ptp(coords, axis=0)))
@@ -104,6 +107,11 @@ def evaluate(ver, par, vs, ps):
     before, after = ncc(x, y), ncc(z, y)
     if before is None or after is None:
         return dict(row, status='no_test_contrast')
+    # 锁定配准与留出区评分后，再独立估计另一半的最优位移，仅诊断空间一致性。
+    local = find_offset(ver, par, vs, test)
+    if local is not None:
+        row.update(test_dx_mm=int(local[2]), test_dy_mm=int(local[1]), test_dz_mm=int(local[0]),
+                   split_difference_mm=float(np.linalg.norm(local - shift)))
     row.update(status='evaluated', dx_mm=int(shift[2]), dy_mm=int(shift[1]), dz_mm=int(shift[0]),
                correction_mm=float(np.linalg.norm(shift)), ncc_before=before, ncc_after=after,
                mae_before=float(np.abs(x-y).mean()), mae_after=float(np.abs(z-y).mean()),
@@ -125,7 +133,50 @@ def summarize(rows):
         result['mae_worse'] = sum(r['mae_after'] > r['mae_before'] for r in valid)
         result['ncc_improved'] = sum(r['ncc_after'] > r['ncc_before'] for r in valid)
         result['near_search_limit'] = sum(r['correction_mm'] >= RADIUS-1 for r in valid)
+        diff = [r['split_difference_mm'] for r in valid if 'split_difference_mm' in r]
+        if diff:
+            result['split_difference_mm'] = dict(pairs=len(diff), median=float(np.median(diff)),
+                                                rms=float(np.sqrt(np.mean(np.square(diff)))), maximum=max(diff))
     return result
+
+
+def evaluate_pair(folder):
+    info = read_json(folder / 'pair.json')
+    ref, ver, par, vs, ps = read_pair(folder)
+    if (info['pair'] != folder.name or info['grid']['frame'] != 'Tracker'
+            or list(ref.GetSize()) != info['grid']['size_xyz']
+            or not np.allclose(ref.GetOrigin(), info['grid']['origin_xyz_mm'], rtol=0, atol=1e-5)):
+        raise ValueError(f'{folder}: inconsistent pair or physical origin')
+    row = dict(pair=folder.name, trajectory=folder.name.split('_')[-1],
+               plane_angle_deg=info['plane_angle_deg'])
+    row.update(evaluate(ver, par, vs, ps))
+    if row['overlap_voxels'] != info['shared_support_voxels']:
+        raise ValueError(f'{folder}: support mismatch')
+    for key in ('ver', 'par'):
+        scan = info[key]
+        if (scan['valid_frames'] + scan['geometry_only_frames'] != scan['plus_log_frames']
+                or row[key+'_voxels'] != scan['support_voxels']):
+            raise ValueError(f'{folder}: {key} frames or support mismatch')
+        row[key+'_frames'] = scan['valid_frames']
+    return row
+
+
+def write_report(rows, source, out):
+    rows = sorted(rows, key=lambda r: r['pair'])
+    if not rows:
+        raise ValueError('No completed pairs')
+    with (out/'alignment.csv').open('w', newline='', encoding='utf-8-sig') as f:
+        writer = csv.DictWriter(f, fieldnames=list(dict.fromkeys(k for row in rows for k in row)))
+        writer.writeheader()
+        writer.writerows(rows)
+    groups = {k: summarize([r for r in rows if r['trajectory'] == k]) for k in 'LCS'}
+    write_json(out/'alignment.json', dict(
+        source=str(source.resolve()), all_pairs=summarize(rows), by_trajectory=groups, rows=rows,
+        method='Par fixed. Ver sampled at point + dXYZ mm. Integer translation, NCC, radius 8 mm. '
+               'Low-coordinate half for fitting and high half for validation along longest tracker extent. '
+               '9 mm buffer on each side. Before and after compared on identical supported test voxels. '
+               'Equal weight per pair. Split difference is disagreement between two separately fitted offsets, '
+               'not a landmark error. No independent landmark or absolute error available.'))
 
 
 def main():
@@ -136,26 +187,10 @@ def main():
     args.out.mkdir(exist_ok=True, parents=True)
     rows = []
     for folder in sorted(p.parent for p in args.source.glob('*/pair.json')):
-        info = read_json(folder / 'pair.json')
-        _, ver, par, vs, ps = read_pair(folder)
-        row = dict(pair=folder.name, trajectory=folder.name.split('_')[-1],
-                   plane_angle_deg=info['plane_angle_deg'])
-        row.update(evaluate(ver, par, vs, ps))
+        row = evaluate_pair(folder)
         rows.append(row)
         print(folder.name, row['status'], row.get('mae_before'), row.get('mae_after'), flush=True)
-    if not rows:
-        raise ValueError('No completed pairs')
-    with (args.out/'alignment.csv').open('w', newline='', encoding='utf-8-sig') as f:
-        writer = csv.DictWriter(f, fieldnames=list(dict.fromkeys(k for row in rows for k in row)))
-        writer.writeheader()
-        writer.writerows(rows)
-    groups = {k: summarize([r for r in rows if r['trajectory'] == k]) for k in 'LCS'}
-    write_json(args.out/'alignment.json', dict(
-        source=str(args.source.resolve()), all_pairs=summarize(rows), by_trajectory=groups, rows=rows,
-        method='Par fixed. Ver sampled at point + dXYZ mm. Integer translation, NCC, radius 8 mm. '
-               'Low-coordinate half for fitting and high half for validation along longest tracker extent. '
-               '9 mm buffer on each side. Before and after compared on identical supported test voxels. '
-               'Equal weight per pair. No independent landmark or absolute error available.'))
+    write_report(rows, args.source, args.out)
 
 
 if __name__ == '__main__':
