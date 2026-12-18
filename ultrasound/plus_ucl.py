@@ -206,8 +206,11 @@ def reconstruct(exe, folder, kind, scan, planes, origin, size, work):
         raise ValueError(f'{kind} unexpected PLUS grid {gray.GetSize()} {gray.GetOrigin()}, expected {size} {origin}')
     values, weights = sitk.GetArrayViewFromImage(gray), sitk.GetArrayViewFromImage(accum)
     support = weights > 0
-    if not support.any() or not np.isfinite(values).all() or values.min() < 0 or values.max() > 255.001:
-        raise ValueError(f'invalid {kind} weights or grayscale')
+    if not support.any() or not np.isfinite(weights).all() or weights.min() < 0:
+        raise ValueError(f'invalid {kind} accumulation')
+    # PLUS float interpolation can undershoot zero for small weights. Keep its raw output.
+    if not np.isfinite(values).all() or values.min() < -0.001 or values.max() > 255.001:
+        raise ValueError(f'invalid {kind} grayscale range [{values.min()}, {values.max()}]')
     np.savez_compressed(folder/f'{kind}_frames.npz', image_indices=scan.info['image_indices'],
                         timestamps_s=scan.times, image_to_tracker=scan.matrices, sector_yx=scan.mask)
     scan.info.update(volume=image.name, accumulation=weight.name, support_voxels=int(support.sum()),
@@ -244,6 +247,8 @@ def run_pair(archive, calib, exe, output, pair):
 def contract(calib):
     return {
         'dataset': 'zenodo:7740734', 'source_revision': 'ucl-candi/freehand@'+UCL_REVISION,
+        'preprocessing': ['data/prep.py', 'data/utils.py', 'data/calib.py'],
+        'raw_files': {ARCHIVE: ZIP_MD5, 'calib_matrix.csv': CALIB_MD5},
         'pair_pattern': '{subject}_{side}_{trajectory}', 'subject': '000..018', 'side': ['L', 'R'],
         'trajectory': ['L', 'C', 'S'], 'first_pair': '000_L_L',
         'paths': {
@@ -252,7 +257,8 @@ def contract(calib):
             'metadata': '<pair>/pair.json', 'summary': 'summary.json', 'status': 'status.json',
             'evidence': '<pair>/{ver,par}_frames.npz (image_indices, timestamps_s, image_to_tracker, sector_yx)',
         },
-        'ready': 'Read a pair after pair.json appears. Paths are relative to contract.json.',
+        'ready': 'Read a pair after pair.json appears. Paths here are relative to contract.json. '
+                 'Output filenames inside pair.json are relative to its own folder.',
         'frame': 'Tracker', 'units': 'mm', 'calibration': calib,
         'physical_coordinates': 'Tracker XYZ, no anatomical conversion or recentering. Shared grid within each pair, '
                                 'identity direction, 1 mm spacing. Offset is the centre of voxel (0,0,0). '
@@ -265,6 +271,8 @@ def contract(calib):
                        'Excludes constant padding and overlays. May omit static tissue or include moving overlays. '
                        'Zeros inside the estimated sector are retained.',
         'support': 'Per-direction PLUS accumulation > 0 (LINEAR, MEAN, no hole filling), includes interpolation support.',
+        'grayscale': 'Raw float PLUS output, no clipping. Up to 0.001 numerical overshoot allowed at both limits. '
+                     'Exported weights are quantized. Some nonzero gray voxels have zero exported weight.',
         'grid_limits': 'Two bounds-only planes contain only -1, rejected by PixelRejectionThreshold=0. '
                        'PLUS log count includes them. valid_frames excludes them.',
         'plane_angle_deg': 'Acute angle between direction-wise mean unit normals of retained planes.',
@@ -272,23 +280,15 @@ def contract(calib):
     }
 
 
-def summary(output, pairs, failures, verified):
-    records = []
-    for pair in pairs:
-        path = output/pair/'pair.json'
-        if pair in failures or not path.exists():
-            continue
-        meta = json.loads(path.read_text(encoding='utf-8'))
-        records.append(dict(pair=pair, metadata=f'{pair}/pair.json', trajectory=meta['trajectory'],
-                            ver_frames=meta['ver']['valid_frames'], par_frames=meta['par']['valid_frames'],
-                            plane_angle_deg=meta['plane_angle_deg'], shared_support_voxels=meta['shared_support_voxels']))
+def summary(output, pairs, records, failures):
     by_trajectory = {}
     for t in 'LCS':
         scans = [row for row in records if row['trajectory'] == t]
         by_trajectory[t] = dict(pairs=len(scans), ver_frames=sum(x['ver_frames'] for x in scans),
                                 par_frames=sum(x['par_frames'] for x in scans))
-    result = dict(zip_md5=ZIP_MD5 if verified else None, calib_md5=CALIB_MD5, requested=len(pairs),
+    result = dict(zip_md5=ZIP_MD5, calib_md5=CALIB_MD5, requested=len(pairs),
                   ready=len(records), by_trajectory=by_trajectory, failures=failures,
+                  excluded_frames=sum(r['excluded_frames'] for r in records),
                   no_overlap=[r['pair'] for r in records if not r['shared_support_voxels']], pairs=records)
     write_json(output/'summary.json', result)
     return result
@@ -296,6 +296,22 @@ def summary(output, pairs, failures, verified):
 
 def pair_ids(trajectories):
     return [f'{i:03d}_{side}_{t}' for t in 'LCS' if t in trajectories for i in range(19) for side in 'LR']
+
+
+def completed_pair(archive, folder):
+    meta = json.loads((folder/'pair.json').read_text(encoding='utf-8'))
+    subject, side, trajectory = folder.name.split('_')
+    rows = scans_for_subject(archive, subject)
+    for kind in ('Ver', 'Par'):
+        info = meta[kind.lower()]
+        name, start, end = rows[side+'H', kind, trajectory]
+        if (meta['pair'] != folder.name or name != info['source'] or (start, end) != (info['start'], info['end_exclusive'])
+                or info['crc32'] != f'{archive.getinfo(name).CRC:08x}'):
+            raise ValueError(f'source mismatch for {folder.name}/{kind}')
+        for field in ('volume', 'accumulation', 'evidence'):
+            if not (folder/info[field]).is_file():
+                raise FileNotFoundError(folder/info[field])
+    return meta
 
 
 def main():
@@ -318,25 +334,24 @@ def main():
         parser.error('use a new output directory or --resume to reuse existing pairs')
     write_json(output/'contract.json', contract(params))
     failures = {}
+    records = []
     with zipfile.ZipFile(data) as archive:
         for key in pairs:
             folder = output/key
             try:
                 if args.resume and (folder/'pair.json').is_file():
-                    meta = json.loads((folder/'pair.json').read_text(encoding='utf-8'))
-                    for kind in ('ver', 'par'):
-                        info = meta[kind]
-                        if info['crc32'] != f'{archive.getinfo(info["source"]).CRC:08x}':
-                            raise ValueError(f'source CRC mismatch for {key}')
-                        for field in ('volume', 'accumulation', 'evidence'):
-                            if not (folder/info[field]).is_file():
-                                raise FileNotFoundError(folder/info[field])
+                    meta = completed_pair(archive, folder)
                 else:
-                    run_pair(archive, calib, exe, output, key)
+                    meta = run_pair(archive, calib, exe, output, key)
+                records.append(dict(pair=key, metadata=f'{key}/pair.json', trajectory=meta['trajectory'],
+                                    ver_frames=meta['ver']['valid_frames'], par_frames=meta['par']['valid_frames'],
+                                    excluded_frames=sum(len(meta[k]['excluded']) for k in ('ver', 'par')),
+                                    plane_angle_deg=meta['plane_angle_deg'],
+                                    shared_support_voxels=meta['shared_support_voxels']))
             except (KeyError, ValueError, OSError, RuntimeError, subprocess.CalledProcessError) as exc:
                 failures[key] = str(exc)
                 print(key, exc, flush=True)
-            result = summary(output, pairs, failures, True)
+            result = summary(output, pairs, records, failures)
             complete = result['ready']+len(failures) == len(pairs)
             stage = 'reconstructing' if not complete else 'partial' if failures else 'complete'
             write_json(output/'status.json', dict(

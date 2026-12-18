@@ -27,9 +27,12 @@ def read_pair(folder):
                 or not np.allclose(image.GetDirection(), np.eye(3).ravel())):
             raise ValueError(f'{folder}: inconsistent 1 mm tracker grid: {stem}')
         array = sitk.GetArrayFromImage(image)
-        if not np.isfinite(array).all() or array.min() < 0:
+        weights = 'accumulation' in stem
+        # PLUS 的浮点灰度允许与重建入口相同的微小舍入偏差；权重仍须非负。
+        invalid = array.min() < 0 if weights else (array.min() < -0.001 or array.max() > 255.001)
+        if invalid or not np.isfinite(array).all():
             raise ValueError(f'{folder}: invalid values: {stem}')
-        arrays.append(array > 0 if 'accumulation' in stem else array.astype(np.float32))
+        arrays.append(array > 0 if weights else array.astype(np.float32))
     return reference, *arrays
 
 
