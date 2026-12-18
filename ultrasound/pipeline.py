@@ -85,6 +85,10 @@ def describe(out, sweep, calibration, selected, holdout, digest=None):
                                      invalid='NaN for translation, quaternion and T_W_from_E where valid_pose is false'),
                     calibration=calibration, status='synchronized' if calibration else 'awaiting_extrinsic_calibration',
                     software=versions(), command=[sys.executable, '-m', 'ultrasound', *sys.argv[1:]])
+    if calibration and 'binding' in calibration:
+        manifest['transforms'] = ('T_W_from_E already includes T_W_from_tracking_reference; '
+                                  'E denotes the tracked body: ' + calibration['pose_frame'] +
+                                  '. T_W_from_I = T_W_from_E @ T_E_from_I (combined or two-stage)')
     arrays = dict(frame_id=sweep.ids, sweep_id=np.full(len(valid), sweep.sweep_id), frame_time_s=sweep.times,
                   valid_pose=valid, selected=selected, holdout=holdout, status=sweep.reasons,
                   T_W_from_E=sweep.end_poses,

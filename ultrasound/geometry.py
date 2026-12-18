@@ -99,6 +99,8 @@ class ImageGeometry:
 
 
 def calibrated_poses(end_poses, calibration):
+    if 'bindings' in calibration:
+        raise ValueError('多段标定须先用 ultrasound.plus_calibration 核对来源并应用公共坐标变换')
     if not calibration.get('source'):
         raise ValueError("标定 JSON 须注明固定变换的来源 source")
     combined = 'T_E_from_I' in calibration

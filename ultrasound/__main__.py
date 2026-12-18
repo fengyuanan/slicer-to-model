@@ -76,6 +76,8 @@ def main():
             sub.add_argument('--plus', type=Path, default=DEFAULT_PLUS, help='PLUS VolumeReconstructor 可执行文件')
             sub.add_argument('--holdout', type=int, default=0, help='从中间留出 N 个有效帧，用于重投影')
     commands.choices['reconstruct'].add_argument('--selection', type=Path, help='使用 select-frames 冻结的原帧清单')
+    commands.choices['reconstruct'].add_argument('--calibration-check', type=Path,
+        help='冻结实拍重建需要的 plus_calibration 验收报告 calibration_check.json')
     demo = commands.choices['demo']
     demo.add_argument('--seed', type=int, default=42)
     demo.add_argument('--ct', type=Path, help='从 CT 体数据采样斜切片，以同一 CT 为参考')
@@ -268,10 +270,25 @@ def main():
         run(out, sweep, calibration, **options, reference=truth,
             reduction=args.reduction, fuse_labels=args.fuse_labels)
     else:
-        calibration = read_json(args.calibration) if args.calibration else None
+        check_path = getattr(args, 'calibration_check', None)
+        selection_path = options.get('selection')
+        if check_path and not (selection_path and args.calibration):
+            parser.error('--calibration-check 需同时指定 --selection 和 --calibration')
+        if selection_path and args.calibration and not check_path:
+            parser.error('冻结清单实拍重建须提供 --calibration-check 验收报告')
+        calibration = read_json(args.calibration) if args.calibration and not check_path else None
+        if calibration and 'bindings' in calibration:
+            parser.error('带来源绑定的标定请使用 --selection 和 --calibration-check，勿直接套用单段外参')
+        file_hash = digest(args.input)
         with h5py.File(args.input, 'r') as file:
             sweep = read_sweep(file, args.sweep, args.start, args.count, args.max_pose_gap_s)
-            run(out, sweep, calibration, **options, inspect=args.action=='inspect', digest=digest(args.input))
+            if check_path:
+                from .plus_calibration import checked_sweep
+                try:
+                    sweep, calibration = checked_sweep(sweep, file_hash, selection_path, args.calibration, check_path)
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    parser.error(f'实拍标定核验失败：{exc}')
+            run(out, sweep, calibration, **options, inspect=args.action=='inspect', digest=file_hash)
         if args.action == 'reconstruct' and not calibration:
             parser.exit(2, '已导出同步结果。真实体重建需要 --calibration 提供末端至图像的固定变换。\n')
 

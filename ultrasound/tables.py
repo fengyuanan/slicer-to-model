@@ -21,10 +21,16 @@ def write_tables(package, manifest, records):
     opt = manifest['optimization']
     plus = manifest['plus']
     calibration = manifest.get('calibration') or {}
+    verification = calibration.get('verification', {})
+    independent = verification.get('independent', {})
+    crossing = verification.get('cross_sweep', {})
     runs = [dict(common, source=manifest['source'].get('file') or manifest['case_id'],
                  kind=manifest['kind'], calibration_source=calibration.get('source'),
                  coordinate_frame=records.get('coordinate_frame', 'W'),
-                 calibration_rms_mm=None, calibration_max_error_mm=None,
+                 calibration_rms_mm=independent.get('rms_error_mm'), calibration_max_error_mm=independent.get('max_error_mm'),
+                 calibration_point_count=independent.get('point_count'), calibration_id=calibration.get('calibration_id'),
+                 cross_sweep_pairs=crossing.get('point_count'), cross_sweep_rms_mm=crossing.get('rms_error_mm'),
+                 cross_sweep_max_error_mm=crossing.get('max_error_mm'), tolerance_mm=verification.get('tolerance_mm'),
                  plus_version=plus['version'], method=plus['settings']['Interpolation'],
                  compounding=plus['settings']['CompoundingMode'], fill_holes=plus['settings']['FillHoles'],
                  optimization_enabled=opt['enabled'], skip_reason=opt.get('skip_reason'),
